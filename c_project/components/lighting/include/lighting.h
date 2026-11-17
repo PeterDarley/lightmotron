@@ -16,6 +16,14 @@
 #define MAX_LEDS 300
 #endif
 
+/* pattern_lava: capped small and embedded directly (not heap-allocated) --
+ * unlike filter_state_t's per-LED deviation array (which scales with
+ * MAX_LEDS and is heap-allocated specifically to avoid a large fixed cost
+ * repeated across every job slot, see BUILD_NOTES.md), this is a handful
+ * of small structs and stays cheap even multiplied by every job slot in
+ * MAX_ACTIVE_SCENES * MAX_JOBS_PER_SCENE. */
+#define MAX_LAVA_BLOBS 10
+
 /**
  * LED output entry from a pattern function.
  */
@@ -61,6 +69,19 @@ typedef struct {
 } filter_state_t;
 
 /**
+ * One pattern_lava blob: position, heading, and its own randomized speed/
+ * size/brightness (see pattern_lava's comment for the "various sizes...
+ * various speeds...mostly the same direction" design).
+ */
+typedef struct {
+    float x, y;
+    float angle;        /* degrees; fixed for the blob's lifetime */
+    float speed_factor; /* 0.5x-2.0x multiplier on job->speed, applied each tick so live speed edits take effect */
+    float radius;       /* this blob's own glow radius */
+    float brightness;   /* peak intensity: 0.5x-1.0x of its 1/blob_count share of full color */
+} lava_blob_t;
+
+/**
  * Active job state within a scene.
  */
 typedef struct {
@@ -85,6 +106,7 @@ typedef struct {
     int sparking;     /* fire */
     int spacing;      /* theater_chase */
     float ball_radius; /* bouncing_ball: glow falloff radius, in grid cells */
+    float speed;       /* bouncing_ball/lava: grid cells moved per second (higher is faster) */
     /* For a 2D pattern only: the shape target_indices[] is laid out in
      * (row * grid_width + col, value = LED index or -1 for a gap), set by
      * range_topology_resolve(). Meaningless/0 for a 1D job. */
@@ -103,6 +125,16 @@ typedef struct {
      * random meeting point uses this. */
     int retained_meet_index;
     bool retained_meet_set;
+    /* bouncing_ball's own persisted state: position (grid cells) and
+     * direction (degrees). The random per-bounce jitter is cumulative, so
+     * the trajectory can't be recomputed from the tick count and has to be
+     * integrated and remembered. */
+    float ball_x, ball_y, ball_angle;
+    bool ball_init;
+    /* pattern_lava's own persisted state: one entry per blob (see
+     * lava_blob_t), initialized once on the job's first tick. */
+    lava_blob_t lava_blobs[MAX_LAVA_BLOBS];
+    bool lava_init;
     /* Filter chain */
     struct {
         char filter_name[32];

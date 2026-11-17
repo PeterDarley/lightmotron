@@ -283,19 +283,18 @@ static void lowercase_trim(const char *in, char *out, size_t outsz)
     out[len] = '\0';
 }
 
-typedef struct {
-    char ssid[64];
-    char password[64];
-} wifi_reconnect_args_t;
-
 static void hostname_reconnect_task(void *arg)
 {
-    wifi_reconnect_args_t *args = (wifi_reconnect_args_t *)arg;
+    cJSON *networks = (cJSON *)arg;
     vTaskDelay(pdMS_TO_TICKS(500));
     wifi_manager_disconnect();
     vTaskDelay(pdMS_TO_TICKS(1000));
-    wifi_manager_connect(args->ssid, args->password);
-    free(args);
+    /* Scan + try whichever saved network is actually visible, same as
+     * boot -- not necessarily the one most recently connected, since the
+     * device could plausibly be in range of a different saved network by
+     * the time this runs. */
+    wifi_manager_connect_known(networks, NULL, 0);
+    cJSON_Delete(networks);
     vTaskDelete(NULL);
 }
 
@@ -305,17 +304,12 @@ static void apply_hostname_and_restart(const char *hostname)
 {
     wifi_manager_set_hostname(hostname);
 
-    wifi_reconnect_args_t *args = calloc(1, sizeof(wifi_reconnect_args_t));
     persistent_dict_t *store = persistent_dict_open(STORAGE_SYSTEM_SETTINGS_FILE);
-    if (store) {
-        cJSON *wifi = persistent_dict_get_dup(store, "wifi");
-        if (wifi) {
-            snprintf(args->ssid, sizeof(args->ssid), "%s", json_get_string(wifi, "ssid", ""));
-            snprintf(args->password, sizeof(args->password), "%s", json_get_string(wifi, "password", ""));
-            cJSON_Delete(wifi);
-        }
-    }
-    xTaskCreate(hostname_reconnect_task, "hostname_reconnect", 3072, args, 3, NULL);
+    cJSON *wifi = store ? persistent_dict_get_dup(store, "wifi") : NULL;
+    cJSON *networks = json_get_array(wifi, "networks");
+    cJSON *networks_copy = networks ? cJSON_Duplicate(networks, 1) : cJSON_CreateArray();
+    cJSON_Delete(wifi);
+    xTaskCreate(hostname_reconnect_task, "hostname_reconnect", 4096, networks_copy, 3, NULL);
 }
 
 /* Mirrors HostnameView._redirect_response(). */
@@ -494,7 +488,19 @@ static void add_system_settings_context(cJSON *ctx)
         audio_players = persistent_dict_get_dup(store, "audio_players");
     }
 
-    cJSON_AddStringToObject(ctx, "ss_wifi_ssid", json_get_string(wifi, "ssid", ""));
+    {
+        /* Never sends saved passwords back to the browser -- each row's
+         * password field starts blank; leaving it blank on save keeps
+         * that row's existing password (see the POST handler below). */
+        cJSON *networks_in = json_get_array(wifi, "networks");
+        cJSON *networks_out = cJSON_CreateArray();
+        for (cJSON *net = networks_in ? networks_in->child : NULL; net; net = net->next) {
+            cJSON *entry = cJSON_CreateObject();
+            cJSON_AddStringToObject(entry, "ssid", json_get_string(net, "ssid", ""));
+            cJSON_AddItemToArray(networks_out, entry);
+        }
+        cJSON_AddItemToObject(ctx, "ss_wifi_networks", networks_out);
+    }
     cJSON_AddStringToObject(ctx, "ss_hostname", hostname);
     {
         cJSON *psu = store ? persistent_dict_get(store, "power_supply_amps") : NULL;
@@ -553,26 +559,37 @@ http_response_t *view_system_settings(http_request_t *req)
         return webserver_render_response("setup/system_settings.html", ctx);
     }
 
-    /* --- WiFi ---
-     * Preserve the existing SSID/password when a field is left blank -
-     * otherwise saving unrelated settings (e.g. just the hostname) with
-     * WiFi fields left empty would silently wipe stored credentials. */
-    const char *ssid_in = request_get_form_field(req, "wifi_ssid");
-    const char *password_in = request_get_form_field(req, "wifi_password");
-    char ssid[65] = "";
-    char password[128] = "";
+    /* --- WiFi networks (parallel arrays; each row is one saved network) ---
+     * A blank password on a row whose SSID matches an already-saved network
+     * keeps that network's existing password - otherwise saving unrelated
+     * settings (e.g. just the hostname) with the password field left blank
+     * would silently wipe it. A blank password on a new SSID is stored as
+     * empty (an open network). */
+    persistent_dict_t *store = persistent_dict_open(STORAGE_SYSTEM_SETTINGS_FILE);
+    cJSON *existing_wifi = store ? persistent_dict_get_dup(store, "wifi") : NULL;
+    cJSON *existing_networks = json_get_array(existing_wifi, "networks");
 
-    if ((ssid_in && ssid_in[0]) && (password_in && password_in[0])) {
-        snprintf(ssid, sizeof(ssid), "%s", ssid_in);
-        snprintf(password, sizeof(password), "%s", password_in);
-    } else {
-        persistent_dict_t *store = persistent_dict_open(STORAGE_SYSTEM_SETTINGS_FILE);
-        cJSON *wifi = store ? persistent_dict_get_dup(store, "wifi") : NULL;
-        snprintf(ssid, sizeof(ssid), "%s",
-                 (ssid_in && ssid_in[0]) ? ssid_in : json_get_string(wifi, "ssid", ""));
-        snprintf(password, sizeof(password), "%s",
-                 (password_in && password_in[0]) ? password_in : json_get_string(wifi, "password", ""));
-        if (wifi) cJSON_Delete(wifi);
+    int n_networks = form_field_count(req, "wifi_ssid");
+    cJSON *networks = cJSON_CreateArray();
+    for (int i = 0; i < n_networks; i++) {
+        const char *net_ssid = form_field_at(req, "wifi_ssid", i);
+        const char *net_password = form_field_at(req, "wifi_password", i);
+        if (!net_ssid || !net_ssid[0]) continue;
+
+        const char *use_password = (net_password && net_password[0]) ? net_password : NULL;
+        if (!use_password && existing_networks) {
+            for (cJSON *net = existing_networks->child; net; net = net->next) {
+                if (strcasecmp(json_get_string(net, "ssid", ""), net_ssid) == 0) {
+                    use_password = json_get_string(net, "password", "");
+                    break;
+                }
+            }
+        }
+
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddStringToObject(entry, "ssid", net_ssid);
+        cJSON_AddStringToObject(entry, "password", use_password ? use_password : "");
+        cJSON_AddItemToArray(networks, entry);
     }
 
     /* --- Hostname --- */
@@ -701,19 +718,23 @@ http_response_t *view_system_settings(http_request_t *req)
     if (error) {
         cJSON_Delete(strips);
         cJSON_Delete(audio_players);
+        cJSON_Delete(networks);
+        cJSON_Delete(existing_wifi);
         cJSON *ctx = build_global_context();
         add_system_settings_context(ctx);
         cJSON_AddStringToObject(ctx, "error", error);
         return webserver_render_response("setup/system_settings.html", ctx);
     }
 
-    persistent_dict_t *store = persistent_dict_open(STORAGE_SYSTEM_SETTINGS_FILE);
+    bool blink_on_connect = json_get_bool(existing_wifi, "blink_on_connect", true);
+    bool print_on_connect = json_get_bool(existing_wifi, "print_on_connect", true);
+    cJSON_Delete(existing_wifi);
+
     if (store) {
         cJSON *wifi = cJSON_CreateObject();
-        cJSON_AddStringToObject(wifi, "ssid", ssid);
-        cJSON_AddStringToObject(wifi, "password", password);
-        cJSON_AddBoolToObject(wifi, "blink_on_connect", true);
-        cJSON_AddBoolToObject(wifi, "print_on_connect", true);
+        cJSON_AddItemToObject(wifi, "networks", networks);
+        cJSON_AddBoolToObject(wifi, "blink_on_connect", blink_on_connect);
+        cJSON_AddBoolToObject(wifi, "print_on_connect", print_on_connect);
         persistent_dict_set(store, "wifi", wifi);
         persistent_dict_set(store, "hostname", cJSON_CreateString(hostname));
         persistent_dict_set(store, "neopixels", strips);
@@ -725,6 +746,7 @@ http_response_t *view_system_settings(http_request_t *req)
     } else {
         cJSON_Delete(strips);
         cJSON_Delete(audio_players);
+        cJSON_Delete(networks);
     }
 
     cJSON *ctx = build_global_context();
@@ -1100,15 +1122,18 @@ static void fmt_bytes(size_t num_bytes, char *out, size_t outsz)
     }
 }
 
-/* Redacts the WiFi password the same way _redact_system_settings() does for
- * StorageView: keep ssid, replace only "password" with "***". */
+/* Redacts every saved WiFi network's password the same way
+ * _redact_system_settings() does for StorageView: keep each ssid, replace
+ * only "password" with "***". */
 static cJSON *redact_system_settings(cJSON *system_settings)
 {
     cJSON *copy = cJSON_Duplicate(system_settings, 1);
     if (!copy) return NULL;
-    cJSON *wifi = cJSON_GetObjectItem(copy, "wifi");
-    if (wifi && cJSON_GetObjectItem(wifi, "password")) {
-        cJSON_ReplaceItemInObject(wifi, "password", cJSON_CreateString("***"));
+    cJSON *networks = json_get_array(cJSON_GetObjectItem(copy, "wifi"), "networks");
+    for (cJSON *net = networks ? networks->child : NULL; net; net = net->next) {
+        if (cJSON_GetObjectItem(net, "password")) {
+            cJSON_ReplaceItemInObject(net, "password", cJSON_CreateString("***"));
+        }
     }
     return copy;
 }
@@ -1251,9 +1276,9 @@ http_response_t *view_status(http_request_t *req)
     cJSON_AddStringToObject(ctx, "hostname", hostname);
     if (sys_all) cJSON_Delete(sys_all);
 
-    cJSON *wifi_cfg = sys_store ? persistent_dict_get_dup(sys_store, "wifi") : NULL;
-    cJSON_AddStringToObject(ctx, "wifi_ssid", json_get_string(wifi_cfg, "ssid", ""));
-    if (wifi_cfg) cJSON_Delete(wifi_cfg);
+    /* The actually-connected SSID, not just a stored config value -- with
+     * multiple saved networks there's no single "the" configured one. */
+    cJSON_AddStringToObject(ctx, "wifi_ssid", wifi_manager_get_connected_ssid());
 
     /* CPU / runtime. upy_version/platform reuse the Python build's context
      * keys (MicroPython version / sys.platform have no equivalent here) so

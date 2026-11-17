@@ -218,11 +218,11 @@
             {% endif %}
             {% if param == "number" %}
             <div class="rounded border p-3 mb-2 effect-optional-card">
-                <label class="form-label mb-1" for="param_number">Number of Waves</label>
+                <label class="form-label mb-1" for="param_number">Count</label>
                 <input type="number" class="form-control" name="param_number" id="param_number"
                        value="{{ param_val_number }}"
                        placeholder="e.g., 2" min="1" max="10" step="1" style="max-width: 200px;">
-                <small class="text-muted">How many simultaneous waves.</small>
+                <small class="text-muted">How many simultaneous moving elements (waves, blobs, ...).</small>
             </div>
             {% endif %}
             {% if param == "variation" %}
@@ -290,6 +290,22 @@
                        value="{{ param_val_spacing }}"
                        placeholder="3" min="2" max="20" step="1" style="max-width: 200px;">
                 <small class="text-muted">LEDs between each marching dot.</small>
+            </div>
+            {% endif %}
+            {% if param == "speed" %}
+            <div class="rounded border p-3 mb-2 effect-optional-card">
+                <label class="form-label mb-1">Speed</label>
+                <div class="d-flex align-items-center gap-2" style="max-width: 480px;">
+                    <span class="small text-muted">Slow</span>
+                    <div style="flex: 1; min-width: 120px;">
+                           <input type="range" class="form-range w-100 effect-param-slider" id="speed_slider"
+                               min="0" max="1000" step="1"
+                               oninput="speedSliderChanged(this.value)">
+                    </div>
+                    <span class="small text-muted">Fast</span>
+                </div>
+                <input type="hidden" name="param_speed" id="param_speed" value="{{ param_val_speed }}">
+                <small class="text-muted">How quickly it moves.</small>
             </div>
             {% endif %}
             {% if param == "ball_radius" %}
@@ -406,6 +422,33 @@ function frequencySliderChanged(value) {
 
 function frequencyInputChanged() {
     updateFrequencyControl(document.getElementById('frequency_value').value);
+}
+
+// Speed (pattern_lava/bouncing_ball): a 0-1000 slider position maps
+// logarithmically onto 0.1-40 grid cells/second, since most of the
+// perceptible difference in "speed" lives in the 0.1-5 range -- a linear
+// slider would make everything past the first few percent feel equally
+// "fast". No number is shown; only the Slow/Fast endpoint labels.
+var SPEED_MIN = 0.1, SPEED_MAX = 40;
+
+function speedToSliderPos(speed) {
+    var s = Math.max(SPEED_MIN, Math.min(SPEED_MAX, speed));
+    var t = (Math.log(s) - Math.log(SPEED_MIN)) / (Math.log(SPEED_MAX) - Math.log(SPEED_MIN));
+    return Math.round(t * 1000);
+}
+
+function sliderPosToSpeed(pos) {
+    var t = pos / 1000;
+    return Math.exp(Math.log(SPEED_MIN) + t * (Math.log(SPEED_MAX) - Math.log(SPEED_MIN)));
+}
+
+function speedSliderChanged(pos) {
+    document.getElementById('param_speed').value = sliderPosToSpeed(pos).toFixed(2);
+}
+
+if (document.getElementById('param_speed')) {
+    var initialSpeed = parseFloat(document.getElementById('param_speed').value) || 5.0;
+    document.getElementById('speed_slider').value = speedToSliderPos(initialSpeed);
 }
 
 if (document.getElementById('param_duration')) {

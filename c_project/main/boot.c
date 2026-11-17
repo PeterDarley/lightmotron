@@ -60,14 +60,43 @@ esp_err_t boot_seed_defaults(void)
         persistent_dict_set(sys_settings, "stored_ip_address", val);
     }
 
-    /* Seed WiFi */
+    /* Seed WiFi. "networks" is a list of {ssid,password} -- every network
+     * the device has ever been given, tried in order of signal strength at
+     * connect time (see wifi_manager_connect_known()) -- rather than a
+     * single ssid/password pair. */
     if (!persistent_dict_get(sys_settings, "wifi")) {
         cJSON *wifi = cJSON_CreateObject();
-        cJSON_AddStringToObject(wifi, "ssid", DEFAULT_WIFI_SSID);
-        cJSON_AddStringToObject(wifi, "password", DEFAULT_WIFI_PASSWORD);
+        cJSON *networks = cJSON_CreateArray();
+        if (strlen(DEFAULT_WIFI_SSID) > 0) {
+            cJSON *net = cJSON_CreateObject();
+            cJSON_AddStringToObject(net, "ssid", DEFAULT_WIFI_SSID);
+            cJSON_AddStringToObject(net, "password", DEFAULT_WIFI_PASSWORD);
+            cJSON_AddItemToArray(networks, net);
+        }
+        cJSON_AddItemToObject(wifi, "networks", networks);
         cJSON_AddBoolToObject(wifi, "blink_on_connect", DEFAULT_WIFI_BLINK_ON_CONNECT);
         cJSON_AddBoolToObject(wifi, "print_on_connect", DEFAULT_WIFI_PRINT_ON_CONNECT);
         persistent_dict_set(sys_settings, "wifi", wifi);
+    } else {
+        /* One-time migration for a device set up before "networks"
+         * existed: fold its single stored ssid/password into the new list
+         * so it keeps connecting without the user re-entering anything. */
+        cJSON *wifi = persistent_dict_get(sys_settings, "wifi");
+        if (!json_get_array(wifi, "networks")) {
+            const char *old_ssid = json_get_string(wifi, "ssid", "");
+            cJSON *migrated = cJSON_CreateArray();
+            if (old_ssid[0]) {
+                cJSON *net = cJSON_CreateObject();
+                cJSON_AddStringToObject(net, "ssid", old_ssid);
+                cJSON_AddStringToObject(net, "password", json_get_string(wifi, "password", ""));
+                cJSON_AddItemToArray(migrated, net);
+                ESP_LOGI(TAG, "Migrated stored WiFi network '%s' into the networks list", old_ssid);
+            }
+            cJSON_DeleteItemFromObject(wifi, "networks");
+            cJSON_AddItemToObject(wifi, "networks", migrated);
+            persistent_dict_mark_dirty(sys_settings);
+            persistent_dict_save(sys_settings);
+        }
     }
 
     /* Seed pins */
@@ -271,6 +300,106 @@ static void on_settings_saved(const char *filepath)
     }
 }
 
+/*
+ * Everything that depends on having a network connection: trying every
+ * saved WiFi network, then either standing up mDNS/the web server (on
+ * success) or the captive portal (on failure). Runs as its own task,
+ * spawned from boot_init() *after* LEDs/audio/lighting/animation are
+ * already running, so scenes keep playing through however long this takes
+ * (up to ~20s per connect attempt) instead of the device sitting dark.
+ *
+ * The web server and the captive portal's own HTTP server both bind port
+ * 80, so exactly one of them must run.
+ */
+static void wifi_and_web_task(void *arg)
+{
+    (void)arg;
+
+    persistent_dict_t *sys_settings = persistent_dict_open(STORAGE_SYSTEM_SETTINGS_FILE);
+    cJSON *wifi_obj = persistent_dict_get(sys_settings, "wifi");
+    cJSON *networks = json_get_array(wifi_obj, "networks");
+
+    /* Resolve hostname (falls back to "lightmotron" if unset/empty), matching
+     * boot.py's `_stored_hostname if _stored_hostname else "lightmotron"`. */
+    cJSON *hostname_json = persistent_dict_get(sys_settings, "hostname");
+    const char *hostname = DEFAULT_HOSTNAME;
+    if (hostname_json && hostname_json->valuestring && strlen(hostname_json->valuestring) > 0) {
+        hostname = hostname_json->valuestring;
+    }
+
+    /* Try every saved network (strongest visible match wins -- see
+     * wifi_manager_connect_known()) rather than a single hardcoded
+     * ssid/password, so any network this device has ever been given is
+     * tried automatically. */
+    bool wifi_connected = false;
+    char connected_ssid[33] = "";
+    if (cJSON_GetArraySize(networks) > 0) {
+        esp_err_t ret = wifi_manager_init();
+        if (ret == ESP_OK) {
+            /* Set the DHCP/mDNS hostname before connecting, mirroring
+             * boot.py's network.hostname() call which happens before
+             * WIFIManager connects so it's used for the whole session. */
+            wifi_manager_set_hostname(hostname);
+
+            ret = wifi_manager_connect_known(networks, connected_ssid, sizeof(connected_ssid));
+            if (ret == ESP_OK) {
+                wifi_connected = true;
+                ESP_LOGI(TAG, "WiFi connected to '%s'", connected_ssid);
+
+                /* Set up mDNS */
+                mdns_setup_init(hostname);
+
+                /* Blink LED on connect if configured */
+                cJSON *blink = cJSON_GetObjectItem(wifi_obj, "blink_on_connect");
+                if (blink && cJSON_IsTrue(blink)) {
+                    comms_blink_status_led(3, 100, 100);
+                }
+            }
+        }
+    }
+
+    /* If WiFi failed (or nothing's saved yet), start the captive portal.
+     * Lighting/animation are already running by this point regardless. */
+    if (!wifi_connected) {
+        ESP_LOGW(TAG, "WiFi not connected, starting captive portal");
+        captive_portal_start();
+        vTaskDelete(NULL);
+        return;
+    }
+
+    /* Print hostname/IP info, mirroring boot.py's print() calls */
+    const char *active_ip = wifi_manager_get_ip();
+    ESP_LOGI(TAG, "Hostname: %s", hostname);
+    ESP_LOGI(TAG, "Home URL (mDNS): http://%s.local/", hostname);
+    ESP_LOGI(TAG, "Home URL (IP):   http://%s/", active_ip);
+
+    /* Flash the onboard LED with the IP's last octet in the background,
+     * mirroring boot.py's _run_ip_flash_sequence() thread. */
+    start_ip_flash_sequence(active_ip);
+
+    /* Check if IP needs to be announced (mirrors boot.py's
+     * check_and_announce_ip() call). Audio is already initialized by now
+     * (boot_init() did that before spawning this task), so the
+     * announcement sound has a module to play through. */
+    ip_announcement_check_and_announce();
+
+    /* LEDs/audio/lighting were all initialized in boot_init() before this
+     * task was even spawned, so it's already safe for a request to reach
+     * any page/handler the moment the server starts. Routes were already
+     * registered in boot_init() too -- only needs to happen once. Web
+     * assets were already cached into RAM in boot_init() too, before
+     * animation started -- see that call's comment for why it can't
+     * happen here instead. */
+    esp_err_t ret = webserver_start(DEFAULT_HTTP_PORT);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start web server: %s", esp_err_to_name(ret));
+    } else {
+        ESP_LOGI(TAG, "Web server started on port %d", DEFAULT_HTTP_PORT);
+    }
+
+    vTaskDelete(NULL);
+}
+
 esp_err_t boot_init(void)
 {
     esp_err_t ret;
@@ -372,93 +501,12 @@ esp_err_t boot_init(void)
      * strips, brightness and the power supply rating. */
     persistent_dict_set_save_hook(on_settings_saved);
 
-    /* Read WiFi credentials */
-    persistent_dict_t *sys_settings = persistent_dict_open(STORAGE_SYSTEM_SETTINGS_FILE);
-    cJSON *wifi_obj = persistent_dict_get(sys_settings, "wifi");
-    const char *ssid = "";
-    const char *password = "";
-    if (wifi_obj) {
-        cJSON *ssid_json = cJSON_GetObjectItem(wifi_obj, "ssid");
-        cJSON *pass_json = cJSON_GetObjectItem(wifi_obj, "password");
-        if (ssid_json && ssid_json->valuestring) {
-            ssid = ssid_json->valuestring;
-        }
-        if (pass_json && pass_json->valuestring) {
-            password = pass_json->valuestring;
-        }
-    }
-
-    /* Resolve hostname (falls back to "lightmotron" if unset/empty), matching
-     * boot.py's `_stored_hostname if _stored_hostname else "lightmotron"`. */
-    cJSON *hostname_json = persistent_dict_get(sys_settings, "hostname");
-    const char *hostname = DEFAULT_HOSTNAME;
-    if (hostname_json && hostname_json->valuestring && strlen(hostname_json->valuestring) > 0) {
-        hostname = hostname_json->valuestring;
-    }
-
-    /* Attempt WiFi connection. Mirrors boot.py's
-     * `if not _wifi_ssid or not _wifi_password:` gate -- both must be
-     * present or we skip straight to the captive portal below. */
-    bool wifi_connected = false;
-    if (strlen(ssid) > 0 && strlen(password) > 0) {
-        ret = wifi_manager_init();
-        if (ret == ESP_OK) {
-            /* Set the DHCP/mDNS hostname before connecting, mirroring
-             * boot.py's network.hostname() call which happens before
-             * WIFIManager connects so it's used for the whole session. */
-            wifi_manager_set_hostname(hostname);
-
-            ret = wifi_manager_connect(ssid, password);
-            if (ret == ESP_OK) {
-                wifi_connected = true;
-                ESP_LOGI(TAG, "WiFi connected");
-
-                /* Set up mDNS */
-                mdns_setup_init(hostname);
-
-                /* Blink LED on connect if configured */
-                cJSON *blink = cJSON_GetObjectItem(wifi_obj, "blink_on_connect");
-                if (blink && cJSON_IsTrue(blink)) {
-                    comms_blink_status_led(3, 100, 100);
-                }
-            }
-        }
-    }
-
-    /* If WiFi failed, start captive portal */
-    if (!wifi_connected) {
-        ESP_LOGW(TAG, "WiFi not connected, starting captive portal");
-        captive_portal_start();
-        return ESP_OK; /* Captive portal handles everything from here */
-    }
-
-    /* Print hostname/IP info, mirroring boot.py's print() calls */
-    const char *active_ip = wifi_manager_get_ip();
-    ESP_LOGI(TAG, "Hostname: %s", hostname);
-    ESP_LOGI(TAG, "Home URL (mDNS): http://%s.local/", hostname);
-    ESP_LOGI(TAG, "Home URL (IP):   http://%s/", active_ip);
-
-    /* Flash the onboard LED with the IP's last octet in the background,
-     * mirroring boot.py's _run_ip_flash_sequence() thread. */
-    start_ip_flash_sequence(active_ip);
-
-    /* Load all web assets into RAM before the server starts, so requests are
-     * served from memory and never read flash (see asset_cache.h). Done here,
-     * before audio init below, so the caching reads themselves don't overlap
-     * any UART activity. */
-    asset_cache_init();
-    ESP_LOGI(TAG, "Free internal RAM after asset cache: %u bytes (largest block %u)",
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-
     /* Register web routes now (doesn't accept connections yet -- just
-     * builds the route table), but hold off on webserver_start() until
-     * every subsystem a page/handler can touch (LEDs, audio, lighting) is
-     * initialized below. Starting the server earlier left a real window
-     * where an incoming request's client_task could call into lighting.c
-     * before lighting_init() had created lighting_mutex -- e.g.
-     * lighting_get_active_scenes() taking a still-NULL mutex, asserting. */
+     * builds the route table; wifi_and_web_task() starts the server once a
+     * network decision is made, but the table only needs to exist once). */
     routes_register_all();
+
+    persistent_dict_t *sys_settings = persistent_dict_open(STORAGE_SYSTEM_SETTINGS_FILE);
 
     /* Initialize LEDs */
     cJSON *neopixels = persistent_dict_get(sys_settings, "neopixels");
@@ -503,30 +551,27 @@ esp_err_t boot_init(void)
         ESP_LOGI(TAG, "Audio initialized");
     }
 
-    /* Check if IP needs to be announced (mirrors boot.py's
-     * check_and_announce_ip() call). Must come after audio init above --
-     * this plays a sound through the configured module(s), which don't
-     * exist yet any earlier in boot; running it before init meant the very
-     * first announcement after every boot silently failed with "No audio
-     * modules configured" even when a module was configured. */
-    ip_announcement_check_and_announce();
+    /* Load all web assets into RAM so requests are served from memory and
+     * never read flash once the server starts (see asset_cache.h). Must run
+     * before animation_start(): the scan is dozens of flash reads, each of
+     * which briefly disables interrupts/cache on BOTH cores, and overlapping
+     * it with the running animation task tripped the interrupt watchdog. It
+     * doesn't depend on WiFi, so it doesn't belong in wifi_and_web_task(). */
+    asset_cache_init();
+    ESP_LOGI(TAG, "Free internal RAM after asset cache: %u bytes (largest block %u)",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
     /* Initialize lighting system */
     lighting_init();
     ESP_LOGI(TAG, "Lighting system initialized");
 
-    /* Start web server -- now that LEDs/billboard/audio/lighting are all
-     * initialized, it's safe for a request to reach any page/handler. */
-    ret = webserver_start(DEFAULT_HTTP_PORT);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to start web server");
-        return ret;
-    }
-    ESP_LOGI(TAG, "Web server started on port %d", DEFAULT_HTTP_PORT);
-
     /* Activate whichever scene(s) are marked active_on_boot, or fall back
      * to an arbitrary single scene if none are marked -- matches
-     * Lighting.__init__()'s boot-scene activation in lib/lighting/lighting.py. */
+     * Lighting.__init__()'s boot-scene activation in lib/lighting/lighting.py.
+     * Deliberately unconditional on network state: a scene/effect running
+     * on the physical LEDs has nothing to do with whether anyone can reach
+     * the device over WiFi yet. */
     lighting_activate_boot_scenes();
 
     /* Cache the peak-draw estimate for the status page. */
@@ -534,7 +579,16 @@ esp_err_t boot_init(void)
 
     /* Start animation */
     animation_start();
-    ESP_LOGI(TAG, "Animation started");
+    ESP_LOGI(TAG, "Animation started (network connects in the background)");
+
+    /* WiFi connect (trying every saved network) + whichever of the web
+     * server/captive portal that resolves into runs in its own task from
+     * here -- see wifi_and_web_task()'s comment. Scenes/animation above
+     * are already live and aren't delayed by any of it, including the
+     * up-to-~20-second-per-attempt connect timeout. */
+    if (xTaskCreate(wifi_and_web_task, "wifi_web_task", 8192, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to start wifi_and_web_task");
+    }
 
     ESP_LOGI(TAG, "Boot complete");
 

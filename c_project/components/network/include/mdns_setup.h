@@ -10,9 +10,4 @@
  */
 esp_err_t mdns_setup_init(const char *hostname);
 
-/**
- * Update the mDNS hostname (e.g. after user changes it in settings).
- */
-esp_err_t mdns_setup_set_hostname(const char *hostname);
-
 #endif /* MDNS_SETUP_H */

@@ -516,35 +516,6 @@ static void parse_form_data(const char *body, char *ssid, size_t ssid_len,
 }
 
 /**
- * Save WiFi credentials into system_settings.wifi, preserving any other
- * keys already stored there (mirrors captive_portal.py's merge via
- * dict(sys_settings.get("wifi", {}))).
- */
-static void save_wifi_credentials(const char *ssid, const char *password)
-{
-    persistent_dict_t *sys = persistent_dict_open(STORAGE_SYSTEM_SETTINGS_FILE);
-    cJSON *wifi = persistent_dict_get_dup(sys, "wifi");
-    if (!wifi) {
-        wifi = cJSON_CreateObject();
-    }
-
-    cJSON_DeleteItemFromObject(wifi, "ssid");
-    cJSON_AddStringToObject(wifi, "ssid", ssid);
-    cJSON_DeleteItemFromObject(wifi, "password");
-    cJSON_AddStringToObject(wifi, "password", password);
-
-    if (!cJSON_HasObjectItem(wifi, "blink_on_connect")) {
-        cJSON_AddBoolToObject(wifi, "blink_on_connect", true);
-    }
-    if (!cJSON_HasObjectItem(wifi, "print_on_connect")) {
-        cJSON_AddBoolToObject(wifi, "print_on_connect", true);
-    }
-
-    persistent_dict_set(sys, "wifi", wifi);
-    persistent_dict_save(sys);
-}
-
-/**
  * HTTP server task for the captive portal.
  *
  * Serves the setup page on GET / (and /index.html), redirects any other
@@ -688,7 +659,8 @@ static void http_task(void *pvParameters)
 
             if (strlen(ssid) > 0) {
                 ESP_LOGI(TAG, "%s POST /save: saving credentials for SSID '%s'...", client_ip, ssid);
-                save_wifi_credentials(ssid, password);
+                /* Added alongside any networks already saved, not replacing them. */
+                wifi_manager_save_network(ssid, password);
                 ESP_LOGI(TAG, "%s POST /save: credentials saved, building response...", client_ip);
 
                 char *saved_page = build_saved_page();
@@ -860,7 +832,7 @@ esp_err_t captive_portal_start(void)
     xTaskCreate(dns_task, "dns_task", 4096, NULL, 5, &dns_task_handle);
 
     /* Start HTTP task */
-    /* 16384, not the original 6144: save_wifi_credentials() ->
+    /* 16384, not the original 6144: wifi_manager_save_network() ->
      * persistent_dict_save() -> json_write_file() now runs LittleFS's
      * write path (lfs_dir_commit/lfs_dir_relocatingcommit/lfs_bd_sync/...),
      * which is meaningfully deeper than SPIFFS's was -- overflowed the

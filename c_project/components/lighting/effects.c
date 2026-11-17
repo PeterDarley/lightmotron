@@ -106,6 +106,7 @@ void effect_resolve(const cJSON *effect_def, const cJSON *filters_dict, active_j
     job->sparking = json_get_int(effect_def, "sparking", 120);
     job->spacing = json_get_int(effect_def, "spacing", 3);
     job->ball_radius = (float)json_get_double(effect_def, "ball_radius", 2.0);
+    job->speed = (float)json_get_double(effect_def, "speed", 5.0);
 
     const char *target = json_get_string(effect_def, "target", NULL);
     resolve_target(target, job);

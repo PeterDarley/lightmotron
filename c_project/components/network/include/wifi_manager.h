@@ -2,6 +2,7 @@
 #define WIFI_MANAGER_H
 
 #include "esp_err.h"
+#include "cJSON.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -32,26 +33,24 @@ esp_err_t wifi_manager_init(void);
 esp_err_t wifi_manager_set_hostname(const char *hostname);
 
 /**
- * Connect to a WiFi network in STA mode.
+ * Scan once, then try to connect to whichever saved network (if any) is
+ * actually visible, preferring the strongest signal when more than one
+ * match is in range. SSIDs match case-insensitively (connecting with the
+ * exact broadcast case), so stored credentials with different
+ * capitalisation still connect. `networks` is a cJSON array of
+ * {"ssid":str, "password":str} objects (the system settings
+ * "wifi.networks" shape). Blocks until connected or timeout (20s).
  *
- * Before connecting, scans for nearby networks and resolves *ssid* to the
- * exact-case broadcast SSID (case-insensitive match), mirroring
- * comms.py's WIFIManager._resolve_ssid() so stored credentials with
- * different capitalisation still connect.
- *
- * Blocks until connected or timeout (10s).
+ * On success, writes the connected SSID to `out_ssid` (if non-NULL) and
+ * returns ESP_OK. Returns ESP_ERR_NOT_FOUND if no saved network is visible,
+ * or ESP_FAIL/ESP_ERR_TIMEOUT if the connect itself failed.
  */
-esp_err_t wifi_manager_connect(const char *ssid, const char *password);
+esp_err_t wifi_manager_connect_known(const cJSON *networks, char *out_ssid, size_t out_ssid_size);
 
 /**
  * Disconnect from the current network.
  */
 esp_err_t wifi_manager_disconnect(void);
-
-/**
- * Get the current WiFi state.
- */
-wifi_state_t wifi_manager_get_state(void);
 
 /**
  * Get the current IP address as a string.
@@ -61,13 +60,27 @@ wifi_state_t wifi_manager_get_state(void);
 const char *wifi_manager_get_ip(void);
 
 /**
- * Get the current RSSI (signal strength).
+ * Get the SSID actually connected to right now (empty string if not
+ * connected). With multiple saved networks, this is the only reliable way
+ * to know *which* one is active -- there's no single "the" configured
+ * network anymore.
  */
-int8_t wifi_manager_get_rssi(void);
+const char *wifi_manager_get_connected_ssid(void);
 
 /**
  * Check if WiFi is currently connected.
  */
 bool wifi_manager_is_connected(void);
+
+/**
+ * Remembers a network: adds {ssid,password} to system_settings.wifi.networks
+ * (creating the wifi object/networks array if needed), updating the saved
+ * password in place if that SSID is already known rather than storing a
+ * duplicate. Preserves blink_on_connect/print_on_connect and any other keys
+ * already on the wifi object. Used whenever the user submits credentials
+ * (system settings form, captive portal) so every network they've ever
+ * given the device gets tried automatically from then on.
+ */
+void wifi_manager_save_network(const char *ssid, const char *password);
 
 #endif /* WIFI_MANAGER_H */

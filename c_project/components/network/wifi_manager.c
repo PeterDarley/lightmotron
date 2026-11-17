@@ -6,6 +6,9 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "cJSON.h"
+#include "json_helpers.h"
+#include "persistent_dict.h"
 
 #include <string.h>
 #include <strings.h>
@@ -21,56 +24,13 @@ static const char *TAG = "wifi_manager";
 static EventGroupHandle_t wifi_event_group = NULL;
 static wifi_state_t current_state = WIFI_STATE_DISCONNECTED;
 static char ip_address[16] = "";
+static char connected_ssid[33] = "";
 static bool initialized = false;
 static bool wifi_started = false;
 static esp_netif_t *sta_netif = NULL;
 static int retry_count = 0;
 static bool manual_disconnect = false;
 #define MAX_RETRY 5
-
-/**
- * Scan visible networks and return the exact-case SSID that matches
- * *target_ssid* case-insensitively (mirrors comms.py's _resolve_ssid()).
- *
- * The STA interface must already be started (radio powered on) before this
- * is called. If no match is found, *resolved* is left equal to *target_ssid*
- * so the connection attempt still proceeds.
- */
-static void resolve_ssid(const char *target_ssid, char *resolved, size_t resolved_len)
-{
-    strncpy(resolved, target_ssid, resolved_len - 1);
-    resolved[resolved_len - 1] = '\0';
-
-    wifi_scan_config_t scan_config = {0};
-    esp_err_t ret = esp_wifi_scan_start(&scan_config, true);
-    if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "SSID scan failed (%s), using stored value", esp_err_to_name(ret));
-        return;
-    }
-
-    uint16_t ap_count = 0;
-    esp_wifi_scan_get_ap_num(&ap_count);
-    if (ap_count == 0) {
-        return;
-    }
-
-    wifi_ap_record_t *records = malloc(sizeof(wifi_ap_record_t) * ap_count);
-    if (!records) {
-        return;
-    }
-
-    if (esp_wifi_scan_get_ap_records(&ap_count, records) == ESP_OK) {
-        for (int i = 0; i < ap_count; i++) {
-            if (strcasecmp((const char *)records[i].ssid, target_ssid) == 0) {
-                strncpy(resolved, (const char *)records[i].ssid, resolved_len - 1);
-                resolved[resolved_len - 1] = '\0';
-                break;
-            }
-        }
-    }
-
-    free(records);
-}
 
 static void event_handler(void *arg, esp_event_base_t event_base,
                           int32_t event_id, void *event_data)
@@ -142,15 +102,13 @@ esp_err_t wifi_manager_set_hostname(const char *hostname)
     return ret;
 }
 
-esp_err_t wifi_manager_connect(const char *ssid, const char *password)
+/* Powers on the radio (without a config) so a scan/connect can proceed,
+ * mirroring comms.py's sta_if.active(True). Idempotent. */
+static esp_err_t ensure_radio_started(void)
 {
     if (!initialized) {
         return ESP_ERR_INVALID_STATE;
     }
-
-    /* Power on the radio (without a config) so we can scan for the exact
-     * broadcast SSID before connecting, mirroring comms.py's
-     * sta_if.active(True) followed by _resolve_ssid()/scan(). */
     if (!wifi_started) {
         ESP_ERROR_CHECK(esp_wifi_start());
         wifi_started = true;
@@ -166,13 +124,13 @@ esp_err_t wifi_manager_connect(const char *ssid, const char *password)
             ESP_LOGW(TAG, "Could not disable STA power-save: %s", esp_err_to_name(ps_ret));
         }
     }
+    return ESP_OK;
+}
 
-    char resolved_ssid[33];
-    resolve_ssid(ssid, resolved_ssid, sizeof(resolved_ssid));
-    if (strcmp(resolved_ssid, ssid) != 0) {
-        ESP_LOGI(TAG, "Resolved SSID '%s' -> '%s'", ssid, resolved_ssid);
-    }
-
+/* Configures and connects to an already-resolved (exact-case, as broadcast)
+ * SSID, then blocks until connected or timeout. */
+static esp_err_t connect_with_resolved_ssid(const char *resolved_ssid, const char *password)
+{
     wifi_config_t wifi_config = {0};
     strncpy((char *)wifi_config.sta.ssid, resolved_ssid, sizeof(wifi_config.sta.ssid) - 1);
     strncpy((char *)wifi_config.sta.password, password, sizeof(wifi_config.sta.password) - 1);
@@ -196,6 +154,8 @@ esp_err_t wifi_manager_connect(const char *ssid, const char *password)
         pdMS_TO_TICKS(WIFI_CONNECT_TIMEOUT_MS));
 
     if (bits & WIFI_CONNECTED_BIT) {
+        strncpy(connected_ssid, resolved_ssid, sizeof(connected_ssid) - 1);
+        connected_ssid[sizeof(connected_ssid) - 1] = '\0';
         return ESP_OK;
     } else if (bits & WIFI_FAIL_BIT) {
         ESP_LOGW(TAG, "Connection failed after %d retries", MAX_RETRY);
@@ -208,18 +168,87 @@ esp_err_t wifi_manager_connect(const char *ssid, const char *password)
     return ESP_ERR_TIMEOUT;
 }
 
+esp_err_t wifi_manager_connect_known(const cJSON *networks, char *out_ssid, size_t out_ssid_size)
+{
+    if (out_ssid && out_ssid_size > 0) {
+        out_ssid[0] = '\0';
+    }
+    if (!networks || !cJSON_IsArray(networks) || cJSON_GetArraySize(networks) == 0) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    esp_err_t ret = ensure_radio_started();
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    /* One scan, matched case-insensitively against every saved network,
+     * connecting with the SSID's exact broadcast case. */
+    wifi_scan_config_t scan_config = {0};
+    esp_err_t scan_ret = esp_wifi_scan_start(&scan_config, true);
+    if (scan_ret != ESP_OK) {
+        ESP_LOGW(TAG, "SSID scan failed (%s)", esp_err_to_name(scan_ret));
+        return ESP_FAIL;
+    }
+
+    uint16_t ap_count = 0;
+    esp_wifi_scan_get_ap_num(&ap_count);
+    if (ap_count == 0) {
+        ESP_LOGW(TAG, "No visible networks");
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    wifi_ap_record_t *records = malloc(sizeof(wifi_ap_record_t) * ap_count);
+    if (!records) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (esp_wifi_scan_get_ap_records(&ap_count, records) != ESP_OK) {
+        free(records);
+        return ESP_FAIL;
+    }
+
+    /* esp_wifi_scan_get_ap_records() returns results strongest-RSSI-first,
+     * so the first saved-network match found while walking them in order
+     * is the strongest one actually in range -- no separate RSSI
+     * comparison needed. */
+    char ssid_copy[33] = "";
+    char password_copy[65] = "";
+    bool found = false;
+    for (int i = 0; i < ap_count && !found; i++) {
+        for (cJSON *net = networks->child; net; net = net->next) {
+            const char *saved_ssid = json_get_string(net, "ssid", NULL);
+            if (saved_ssid && strcasecmp((const char *)records[i].ssid, saved_ssid) == 0) {
+                strncpy(ssid_copy, (const char *)records[i].ssid, sizeof(ssid_copy) - 1);
+                strncpy(password_copy, json_get_string(net, "password", ""), sizeof(password_copy) - 1);
+                found = true;
+                break;
+            }
+        }
+    }
+    free(records);
+
+    if (!found) {
+        ESP_LOGW(TAG, "None of the saved networks are visible");
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    ESP_LOGI(TAG, "Matched saved network '%s'", ssid_copy);
+    esp_err_t connect_ret = connect_with_resolved_ssid(ssid_copy, password_copy);
+    if (connect_ret == ESP_OK && out_ssid && out_ssid_size > 0) {
+        strncpy(out_ssid, ssid_copy, out_ssid_size - 1);
+        out_ssid[out_ssid_size - 1] = '\0';
+    }
+    return connect_ret;
+}
+
 esp_err_t wifi_manager_disconnect(void)
 {
     manual_disconnect = true;
     esp_wifi_disconnect();
     current_state = WIFI_STATE_DISCONNECTED;
     ip_address[0] = '\0';
+    connected_ssid[0] = '\0';
     return ESP_OK;
-}
-
-wifi_state_t wifi_manager_get_state(void)
-{
-    return current_state;
 }
 
 const char *wifi_manager_get_ip(void)
@@ -227,16 +256,65 @@ const char *wifi_manager_get_ip(void)
     return ip_address;
 }
 
-int8_t wifi_manager_get_rssi(void)
+const char *wifi_manager_get_connected_ssid(void)
 {
-    wifi_ap_record_t ap_info;
-    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
-        return ap_info.rssi;
-    }
-    return 0;
+    return connected_ssid;
 }
 
 bool wifi_manager_is_connected(void)
 {
     return current_state == WIFI_STATE_CONNECTED;
+}
+
+void wifi_manager_save_network(const char *ssid, const char *password)
+{
+    if (!ssid || !ssid[0]) {
+        return;
+    }
+
+    persistent_dict_t *sys = persistent_dict_open(STORAGE_SYSTEM_SETTINGS_FILE);
+    if (!sys) {
+        return;
+    }
+    cJSON *wifi = persistent_dict_get_dup(sys, "wifi");
+    if (!wifi) {
+        wifi = cJSON_CreateObject();
+    }
+
+    cJSON *networks = json_get_array(wifi, "networks");
+    if (!networks) {
+        networks = cJSON_CreateArray();
+        cJSON_DeleteItemFromObject(wifi, "networks");
+        cJSON_AddItemToObject(wifi, "networks", networks);
+    }
+
+    /* Update in place if this SSID is already saved, rather than storing a
+     * duplicate with a possibly-stale password. */
+    bool updated = false;
+    for (cJSON *net = networks->child; net; net = net->next) {
+        const char *saved_ssid = json_get_string(net, "ssid", NULL);
+        if (saved_ssid && strcasecmp(saved_ssid, ssid) == 0) {
+            cJSON_DeleteItemFromObject(net, "password");
+            cJSON_AddStringToObject(net, "password", password ? password : "");
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        cJSON *net = cJSON_CreateObject();
+        cJSON_AddStringToObject(net, "ssid", ssid);
+        cJSON_AddStringToObject(net, "password", password ? password : "");
+        cJSON_AddItemToArray(networks, net);
+    }
+
+    if (!cJSON_HasObjectItem(wifi, "blink_on_connect")) {
+        cJSON_AddBoolToObject(wifi, "blink_on_connect", true);
+    }
+    if (!cJSON_HasObjectItem(wifi, "print_on_connect")) {
+        cJSON_AddBoolToObject(wifi, "print_on_connect", true);
+    }
+
+    persistent_dict_set(sys, "wifi", wifi);
+    persistent_dict_mark_dirty(sys);
+    persistent_dict_save(sys);
 }

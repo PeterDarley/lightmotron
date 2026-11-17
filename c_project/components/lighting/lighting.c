@@ -272,6 +272,8 @@ static void merge_job_definition(active_job_t *job, active_job_t *fresh)
     job->cooling = fresh->cooling;
     job->sparking = fresh->sparking;
     job->spacing = fresh->spacing;
+    job->ball_radius = fresh->ball_radius;
+    job->speed = fresh->speed;
 
     /* A job that already adopted its predecessor's target at runtime
      * (inherit_target) keeps that; otherwise take the freshly resolved one

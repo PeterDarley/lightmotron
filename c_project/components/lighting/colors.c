@@ -267,3 +267,67 @@ rgb_t color_heat(int heat)
     }
     return result;
 }
+
+/* Smallest raw (pre-curve, pre-brightness) channel value that still
+ * renders as nonzero through leds_show()'s curve + brightness scale,
+ * given the current settings. Cached by get_min_visible_raw() and only
+ * recomputed when either input changes. */
+static uint8_t compute_min_visible_raw(bool curve_enabled, float brightness)
+{
+    if (brightness <= 0.0f) return 255; /* fully dark; no raw value can help */
+    for (int v = 1; v <= 255; v++) {
+        uint8_t after_curve = curve_enabled ? leds_apply_brightness_curve((uint8_t)v) : (uint8_t)v;
+        if ((uint8_t)((float)after_curve * brightness) > 0) return (uint8_t)v;
+    }
+    return 255;
+}
+
+static uint8_t get_min_visible_raw(void)
+{
+    static bool s_cached_curve_enabled = false;
+    static float s_cached_brightness = -1.0f;
+    static uint8_t s_cached_min_visible = 1;
+
+    bool curve_enabled = leds_brightness_curve_enabled();
+    float brightness = leds_get_brightness();
+    if (curve_enabled != s_cached_curve_enabled || brightness != s_cached_brightness) {
+        s_cached_curve_enabled = curve_enabled;
+        s_cached_brightness = brightness;
+        s_cached_min_visible = compute_min_visible_raw(curve_enabled, brightness);
+    }
+    return s_cached_min_visible;
+}
+
+rgb_t color_interpolate_visible(rgb_t a, rgb_t b, float factor)
+{
+    if (factor <= 0.0f) return a;
+    if (factor >= 1.0f) return b;
+
+    /* Raise the factor, before color_interpolate() truncates, to the
+     * smallest one that moves the most-changing channel by a visible step. */
+    uint8_t mv = get_min_visible_raw();
+    int dr = abs((int)b.r - (int)a.r);
+    int dg = abs((int)b.g - (int)a.g);
+    int db = abs((int)b.b - (int)a.b);
+    int max_delta = dr > dg ? dr : dg;
+    if (db > max_delta) max_delta = db;
+
+    if (max_delta > 0) {
+        float min_factor = (float)mv / (float)max_delta;
+        if (factor < min_factor) factor = min_factor;
+    }
+    return color_interpolate(a, b, factor);
+}
+
+rgb_t color_interpolate_visible_soft_edge(rgb_t a, rgb_t b, float factor, float edge_band)
+{
+    if (factor <= 0.0f) return a;
+
+    rgb_t protected_color = color_interpolate_visible(a, b, factor);
+    if (edge_band <= 0.0f || factor >= edge_band) return protected_color;
+
+    /* Fade the floor-protected color back down to `a` over the bottom
+     * `edge_band` of the factor range instead of stepping to it at 0. */
+    float weight = factor / edge_band;
+    return color_interpolate(a, protected_color, weight);
+}

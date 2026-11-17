@@ -656,6 +656,33 @@ uint8_t leds_apply_brightness_curve(uint8_t value)
     return brightness_curve_table[value];
 }
 
+float leds_displayed_level(float raw)
+{
+    if (raw <= 0.0f) return 0.0f;
+    if (raw > 255.0f) raw = 255.0f;
+
+    float level = raw;
+    if (g_brightness_curve) {
+        /* Continuous form of brightness_curve_table[] (see its comment):
+         * 1 + ((v - 1) / 254)^2 * 254 for v >= 1. The table jumps 0 -> 1
+         * between raw 0 and raw 1; below 1 this just ramps linearly so the
+         * function stays continuous for fractional (smoothed) inputs. */
+        if (raw < 1.0f) {
+            level = raw;
+        } else {
+            float n = (raw - 1.0f) / 254.0f;
+            level = 1.0f + n * n * 254.0f;
+        }
+    }
+    if (g_brightness < 0.999f) level *= g_brightness;
+    return level;
+}
+
+bool leds_brightness_curve_enabled(void)
+{
+    return g_brightness_curve;
+}
+
 /* ------------------------------------------------------------------ */
 /* OnboardLED equivalent: single onboard NeoPixel, addressed directly, */
 /* bypassing the configured strips[] entirely (mirrors OnboardLED in    */

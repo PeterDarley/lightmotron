@@ -59,4 +59,20 @@ void color_to_hsv(rgb_t color, float *hue, float *saturation, float *value);
  */
 rgb_t color_heat(int heat);
 
+/**
+ * Like color_interpolate(), but guarantees that any factor > 0 produces a
+ * color that's actually visible once leds_show() applies the brightness
+ * curve and global brightness scale -- a dim glow (e.g. a lava blob at low
+ * system brightness) would otherwise truncate all the way to exactly `a`.
+ */
+rgb_t color_interpolate_visible(rgb_t a, rgb_t b, float factor);
+
+/**
+ * Like color_interpolate_visible(), but fades the guaranteed-visible floor
+ * back down to `a` over the bottom `edge_band` of the factor range (0.2 =
+ * the bottom 20%), so a glow's edge eases out instead of stepping from the
+ * visible floor straight to `a`. Used by pattern_bouncing_ball/pattern_lava.
+ */
+rgb_t color_interpolate_visible_soft_edge(rgb_t a, rgb_t b, float factor, float edge_band);
+
 #endif /* COLORS_H */

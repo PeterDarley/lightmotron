@@ -11,17 +11,33 @@
           hx-swap="outerHTML">
 
         <h6 class="theme-section-heading mt-0 mb-3">WiFi</h6>
-        <div class="row g-2 mb-3">
-            <div class="col-sm-6">
-                <label class="form-label form-label-sm">SSID</label>
-                <input type="text" class="form-control form-control-sm" name="wifi_ssid"
-                       value="{{ ss_wifi_ssid }}" maxlength="64" autocomplete="off">
-            </div>
-            <div class="col-sm-6">
-                <label class="form-label form-label-sm">Password</label>
-                <input type="password" class="form-control form-control-sm" name="wifi_password"
-                       placeholder="(unchanged if blank)" autocomplete="new-password">
-                <div class="form-text">Leave blank to keep the current password.</div>
+        <div class="mb-2">
+            <table class="table table-sm table-borderless mb-2" id="wifi-table">
+                <thead>
+                    <tr>
+                        <th class="form-label-sm ps-0">SSID</th>
+                        <th class="form-label-sm">Password</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody id="wifi-tbody">
+                    {% for network in ss_wifi_networks %}
+                    <tr>
+                        <td class="ps-0"><input type="text" class="form-control form-control-sm" name="wifi_ssid" value="{{ network.ssid }}" maxlength="64" autocomplete="off" required></td>
+                        <td><input type="password" class="form-control form-control-sm" name="wifi_password" placeholder="(unchanged if blank)" autocomplete="new-password"></td>
+                        <td>
+                            <button type="button" class="btn btn-sm btn-outline-danger"
+                                    onclick="this.closest('tr').remove()">✕</button>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+            <button type="button" class="btn btn-sm btn-outline-secondary" onclick="addWifiRow()">+ Add Network</button>
+            <div class="form-text">
+                Every network listed here is remembered; on boot the device scans and
+                connects to whichever one is in range. Leave a row's password blank
+                to keep its existing saved password.
             </div>
         </div>
 
@@ -206,6 +222,16 @@ function addStripRow() {
         '<td><input type="number" class="form-control form-control-sm" name="strip_num" value="30" min="1" max="2048" required></td>' +
         '<td><select class="form-select form-select-sm" name="strip_order">' + options + '</select></td>' +
         '<td class="text-center align-middle"><input class="form-check-input" type="checkbox" name="strip_brightness_curve" value="1" checked></td>' +
+        '<td><button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest(\'tr\').remove()">✕</button></td>' +
+        '</tr>';
+    tbody.insertAdjacentHTML('beforeend', row);
+}
+
+function addWifiRow() {
+    var tbody = document.getElementById('wifi-tbody');
+    var row = '<tr>' +
+        '<td class="ps-0"><input type="text" class="form-control form-control-sm" name="wifi_ssid" value="" maxlength="64" autocomplete="off" required></td>' +
+        '<td><input type="password" class="form-control form-control-sm" name="wifi_password" placeholder="(unchanged if blank)" autocomplete="new-password"></td>' +
         '<td><button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest(\'tr\').remove()">✕</button></td>' +
         '</tr>';
     tbody.insertAdjacentHTML('beforeend', row);

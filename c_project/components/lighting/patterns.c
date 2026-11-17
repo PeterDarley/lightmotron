@@ -10,14 +10,19 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+/* The animation tick runs at a fixed 40Hz (see animation.c); bouncing_ball
+ * and lava divide their "speed" param (grid cells per second) by this to
+ * get the fraction of a cell to move each tick. */
+#define ANIMATION_TICKS_PER_SECOND 40.0f
+
 static const char *TAG = "patterns";
 
 static const char *pattern_names[] = {
     "solid", "blink", "pulse", "fade_in", "breathe", "wave", "cylon", "phaser_strip",
     "rainbow", "color_wipe", "fire", "gradient", "warp_pulse", "theater_chase", "heartbeat",
-    "bouncing_ball"
+    "bouncing_ball", "lava"
 };
-static const int pattern_count = 16;
+static const int pattern_count = 17;
 
 /* Max number of simultaneous wave "heads" pattern_wave will render (mirrors
  * the effect's "number" param). Extra heads beyond this are silently
@@ -660,20 +665,87 @@ int pattern_heartbeat(active_job_t *job, uint32_t local_tick, const rgb_t *curre
     return count;
 }
 
+/* Linear 0..1 falloff (1 at a glow's center, 0 at its edge) eased to a
+ * smoothstep, so the glow's contribution reaches zero with zero slope
+ * instead of cutting off abruptly at its edge. */
+static inline float smoothstep_falloff(float linear_falloff)
+{
+    return linear_falloff * linear_falloff * (3.0f - 2.0f * linear_falloff);
+}
+
+/* Per-LED temporal smoothing for the 2D glow patterns: an exponential
+ * moving average, plus output hysteresis measured in *displayed* units (see
+ * leds_displayed_level()) because the strip's brightness curve compresses
+ * raw 1-16 into a single displayed step -- a raw-unit dead band would be
+ * too small at the dim end and pure lag at the bright end. The average is
+ * kept as float so a small persistent difference can't stall on integer
+ * truncation. One buffer shared by all jobs (like lighting.c's
+ * logical_colors[]): only one pattern writes a given LED at a time. */
+#define GLOW_SMOOTH_HYSTERESIS 0.6f
+#define GLOW_EDGE_BAND 0.2f /* see color_interpolate_visible_soft_edge() */
+#define GLOW_SMOOTH_ALPHA 0.35f /* weight given to this tick's raw color; lower = smoother but slower to react */
+
+typedef struct {
+    float r, g, b;          /* running average (unrounded) */
+    uint8_t er, eg, eb;     /* last value actually emitted */
+    bool valid;
+} glow_state_t;
+
+static glow_state_t s_glow_state[MAX_LEDS];
+
+static inline uint8_t glow_emit(float avg, uint8_t last)
+{
+    float shown_avg = leds_displayed_level(avg);
+    float shown_last = leds_displayed_level((float)last);
+    if (fabsf(shown_avg - shown_last) < GLOW_SMOOTH_HYSTERESIS) return last;
+    return (uint8_t)(avg + 0.5f);
+}
+
+static rgb_t glow_smooth(int led_index, rgb_t raw)
+{
+    if (led_index < 0 || led_index >= MAX_LEDS) return raw;
+
+    glow_state_t *prev = &s_glow_state[led_index];
+    if (!prev->valid) {
+        prev->r = raw.r;
+        prev->g = raw.g;
+        prev->b = raw.b;
+        prev->er = raw.r;
+        prev->eg = raw.g;
+        prev->eb = raw.b;
+        prev->valid = true;
+        return raw;
+    }
+
+    prev->r += ((float)raw.r - prev->r) * GLOW_SMOOTH_ALPHA;
+    prev->g += ((float)raw.g - prev->g) * GLOW_SMOOTH_ALPHA;
+    prev->b += ((float)raw.b - prev->b) * GLOW_SMOOTH_ALPHA;
+
+    prev->er = glow_emit(prev->r, prev->er);
+    prev->eg = glow_emit(prev->g, prev->eg);
+    prev->eb = glow_emit(prev->b, prev->eb);
+
+    rgb_t out = { prev->er, prev->eg, prev->eb };
+    return out;
+}
+
 /*
  * A single LED "ball" bounces around a 2D-enabled named range's own grid
  * (see range_topology.h), elastically off the virtual grid's edges --
  * including gap rows/columns that have no real LED, since the ball moves
  * through full grid space and just doesn't light up a cell that has
- * nothing wired there.
+ * nothing wired there. Each bounce also nudges the ball's direction by a
+ * random -10..+10 degrees, so the path doesn't repeat.
  *
- * Speed uses job->duration the same way pattern_theater_chase does: ticks
- * per 1-cell step, not a raw cells-per-tick number -- the same "ticks per
- * update" interface as every other pattern's Duration control, so the
- * effect editor doesn't need a bespoke speed widget. Position is computed
- * directly from local_tick, not accumulated frame to frame, so there's no
- * persisted ball state on the job at all (mirrors pattern_cylon/
- * pattern_phaser_strip's phase-from-tick approach).
+ * Speed is job->speed, in grid cells per second (higher is faster) -- its
+ * own dedicated control rather than reusing the generic "duration" ticks-
+ * per-step field other patterns use, since "bigger duration = slower"
+ * reads backwards for something explicitly called Speed. The ball moves a
+ * fraction of a cell (speed / ANIMATION_TICKS_PER_SECOND) every tick rather
+ * than a whole cell every N ticks, so motion is smooth at any speed instead
+ * of visibly stepping; each LED's brightness is still a distance-based
+ * falloff from the ball's (fractional) center, so the glow interpolates
+ * between LEDs too.
  *
  * job->target_indices here is a dense row-major grid (job->target_count ==
  * job->grid_width * job->grid_height): target_indices[row*width+col] is
@@ -681,15 +753,6 @@ int pattern_heartbeat(active_job_t *job, uint32_t local_tick, const rgb_t *curre
  * range_topology_resolve() in effects.c's resolve_target() whenever the
  * pattern is 2D (see pattern_is_2d()).
  */
-static float bouncing_ball_axis_position(long step, int max_index)
-{
-    if (max_index <= 0) return 0.0f;
-    long period = 2L * max_index;
-    long phase = step % period;
-    if (phase < 0) phase += period;
-    return (float)((phase <= max_index) ? phase : (period - phase));
-}
-
 int pattern_bouncing_ball(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
                           led_output_t *output, int max_output)
 {
@@ -700,16 +763,52 @@ int pattern_bouncing_ball(active_job_t *job, uint32_t local_tick, const rgb_t *c
     if (width <= 0 || height <= 0 || job->target_count == 0) return 0;
 
     rgb_t color = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 255, 255};
+    rgb_t background = job->color_count > 1 ? job->colors[1] : (rgb_t){0, 0, 0};
     float radius = job->ball_radius > 0.1f ? job->ball_radius : 0.1f;
-    int step_ticks = job->duration > 0 ? job->duration : 6;
+    float speed = job->speed > 0.0f ? job->speed : 5.0f; /* grid cells per second */
+    float step = speed / ANIMATION_TICKS_PER_SECOND; /* fraction of a cell moved this tick */
 
-    long step = (long)local_tick / step_ticks;
-    /* y advances at a different rate than x (73% as fast) so the path
-     * doesn't immediately retrace a short cycle the way a pure diagonal
-     * bounce would. */
-    long step_y = (step * 73L) / 100L;
-    float ball_x = bouncing_ball_axis_position(step, width - 1);
-    float ball_y = bouncing_ball_axis_position(step_y, height - 1);
+    float max_x = (float)(width - 1);
+    float max_y = (float)(height - 1);
+
+    if (!job->ball_init) {
+        job->ball_x = max_x / 2.0f;
+        job->ball_y = max_y / 2.0f;
+        /* Arbitrary non-axis-aligned start so it doesn't just trace the
+         * same horizontal/vertical/diagonal line back and forth forever
+         * before its first bounce (and first random jitter) occurs. */
+        job->ball_angle = 37.0f;
+        job->ball_init = true;
+    }
+
+    if (local_tick > 0) {
+        float rad = job->ball_angle * (float)M_PI / 180.0f;
+        float nx = job->ball_x + cosf(rad) * step;
+        float ny = job->ball_y + sinf(rad) * step;
+        bool bounced = false;
+
+        if (nx < 0.0f || nx > max_x) {
+            job->ball_angle = 180.0f - job->ball_angle;
+            nx = job->ball_x; /* hold this axis for this step; the reflected (and soon jittered) angle takes over next step */
+            bounced = true;
+        }
+        if (ny < 0.0f || ny > max_y) {
+            job->ball_angle = -job->ball_angle;
+            ny = job->ball_y;
+            bounced = true;
+        }
+        if (bounced) {
+            float jitter = ((float)(rand() % 2001) / 100.0f) - 10.0f; /* -10.00..+10.00 degrees */
+            job->ball_angle = fmodf(job->ball_angle + jitter, 360.0f);
+            if (job->ball_angle < 0.0f) job->ball_angle += 360.0f;
+        }
+
+        job->ball_x = nx;
+        job->ball_y = ny;
+    }
+
+    float ball_x = job->ball_x;
+    float ball_y = job->ball_y;
 
     /* Every real LED in the grid must get an output entry each tick, lit or
      * not: lighting_process_tick() only overwrites logical_colors[] for
@@ -718,7 +817,8 @@ int pattern_bouncing_ball(active_job_t *job, uint32_t local_tick, const rgb_t *c
      * forever instead of turning off -- the exact "glow stays on" bug this
      * fixes. Solid/wipe-style patterns don't hit this because they always
      * cover their whole target; a moving, radius-limited glow must emit
-     * black explicitly instead of skipping out-of-range cells. */
+     * the background color explicitly instead of skipping out-of-range
+     * cells. */
     int count = 0;
     for (int cell = 0; cell < job->target_count && count < max_output; cell++) {
         int led = job->target_indices[cell];
@@ -728,15 +828,135 @@ int pattern_bouncing_ball(active_job_t *job, uint32_t local_tick, const rgb_t *c
         int col = cell % width;
         float dx = (float)col - ball_x;
         float dy = (float)row - ball_y;
-        float dist = sqrtf(dx * dx + dy * dy);
-        float falloff = (dist > radius) ? 0.0f : 1.0f - (dist / radius); /* 1 at center, 0 at/beyond the glow's edge */
+        float dist_sq = dx * dx + dy * dy;
+        /* 1 at center, 0 (background) at/beyond the glow's edge */
+        float falloff = (dist_sq > radius * radius) ? 0.0f : smoothstep_falloff(1.0f - (sqrtf(dist_sq) / radius));
 
         output[count].led_index = led;
-        output[count].color = (rgb_t){
-            (uint8_t)((float)color.r * falloff),
-            (uint8_t)((float)color.g * falloff),
-            (uint8_t)((float)color.b * falloff),
-        };
+        /* _visible_: a dim glow edge (or the whole ball at low system
+         * brightness) would otherwise round to 0 after the strip's curve and
+         * brightness scale -- see colors.h. */
+        rgb_t raw_color = color_interpolate_visible_soft_edge(background, color, falloff, GLOW_EDGE_BAND);
+        output[count].color = glow_smooth(led, raw_color);
+        count++;
+    }
+    return count;
+}
+
+/*
+ * A handful of dim blobs of varying size and speed drift across a
+ * 2D-enabled named range's own grid, in roughly the same direction (each
+ * blob's own heading is picked once, at job start, as a shared random base
+ * heading plus its own -10..+10 degree offset -- not rejittered per
+ * bounce, since blobs don't bounce here: they wrap around the grid's
+ * edges, which reads as continuous drifting rather than a billiard-ball
+ * bounce, a better fit for a lava-lamp look). Blobs blend additively where
+ * they overlap, so each blob's own peak brightness (at its own center) is
+ * randomized between half and all of its *share* of full brightness
+ * (1.0 / blob_count): every blob at its peak and perfectly overlapping sums
+ * to exactly full brightness. A lone blob therefore glows at up to its own
+ * share -- more blobs configured means each one, alone, is dimmer.
+ *
+ * Blob state (position/heading/speed/size/brightness) is persisted on the
+ * job (job->lava_blobs[], see lighting.h) and initialized once on the
+ * job's first tick, same convention as bouncing_ball's ball_x/y/angle. Each
+ * blob moves a fraction of a cell every tick, so drifting is smooth at any
+ * speed; each LED's brightness is a distance-based falloff from a blob's
+ * (fractional) center, so the glow interpolates between LEDs too.
+ *
+ * job->target_indices here is the same dense row-major grid described on
+ * pattern_bouncing_ball above.
+ */
+int pattern_lava(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+                  led_output_t *output, int max_output)
+{
+    (void)current_colors;
+
+    int width = job->grid_width;
+    int height = job->grid_height;
+    if (width <= 0 || height <= 0 || job->target_count == 0) return 0;
+
+    rgb_t blob_color = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 80, 0};
+    rgb_t background = job->color_count > 1 ? job->colors[1] : (rgb_t){0, 0, 0};
+    float max_radius = job->ball_radius > 0.1f ? job->ball_radius : 2.5f;
+    float base_speed = job->speed > 0.0f ? job->speed : 4.0f; /* grid cells per second */
+    int blob_count = job->number > 0 ? job->number : 5;
+    if (blob_count > MAX_LAVA_BLOBS) blob_count = MAX_LAVA_BLOBS;
+    float brightness_share = 1.0f / (float)blob_count; /* each blob's slice of full brightness */
+
+    if (!job->lava_init) {
+        float base_angle = (float)(rand() % 360);
+        for (int i = 0; i < MAX_LAVA_BLOBS; i++) {
+            lava_blob_t *b = &job->lava_blobs[i];
+            b->x = (float)(rand() % width);
+            b->y = (float)(rand() % height);
+            float jitter = ((float)(rand() % 2001) / 100.0f) - 10.0f; /* -10.00..+10.00 degrees */
+            b->angle = base_angle + jitter;
+            b->speed_factor = 0.5f + ((float)(rand() % 151) / 100.0f); /* 0.5x - 2.0x -- "various speeds" */
+            float size_factor = 0.4f + ((float)(rand() % 61) / 100.0f); /* 0.4x - 1.0x -- "various sizes" */
+            b->radius = max_radius * size_factor;
+            b->brightness = brightness_share * (0.5f + 0.5f * ((float)(rand() % 1001) / 1000.0f)); /* 0.5x - 1.0x of its share */
+        }
+        job->lava_init = true;
+    }
+
+    if (local_tick > 0) {
+        for (int i = 0; i < blob_count; i++) {
+            lava_blob_t *b = &job->lava_blobs[i];
+            /* From job->speed every tick (not cached on the blob) so a live
+             * speed edit takes effect immediately. */
+            float step = (base_speed * b->speed_factor) / ANIMATION_TICKS_PER_SECOND; /* fraction of a cell moved this tick */
+
+            float rad = b->angle * (float)M_PI / 180.0f;
+            float nx = b->x + cosf(rad) * step;
+            float ny = b->y + sinf(rad) * step;
+            /* Wrap (not bounce) so every blob keeps drifting in its own
+             * direction. The seam is at width/height, not at the last cell
+             * center (width-1): wrapping at width-1 flips a blob sitting
+             * between the two (e.g. x=6.5 on a 7-wide grid) to the far edge
+             * and back every tick. */
+            if (nx < 0.0f) nx += (float)width;
+            else if (nx >= (float)width) nx -= (float)width;
+            if (ny < 0.0f) ny += (float)height;
+            else if (ny >= (float)height) ny -= (float)height;
+            b->x = nx;
+            b->y = ny;
+        }
+    }
+
+    /* Every real LED in the grid gets an output entry each tick, lit or
+     * not -- see pattern_bouncing_ball's comment on why that's required. */
+    int count = 0;
+    for (int cell = 0; cell < job->target_count && count < max_output; cell++) {
+        int led = job->target_indices[cell];
+        if (led < 0) continue; /* gap cell -- nothing wired here */
+
+        int row = cell / width;
+        int col = cell % width;
+
+        /* Additive: no blob's peak exceeds its brightness share, so the sum
+         * stays within full brightness even if every blob overlaps here. */
+        float intensity_sum = 0.0f;
+        for (int i = 0; i < blob_count; i++) {
+            lava_blob_t *b = &job->lava_blobs[i];
+            float dx = (float)col - b->x;
+            float dy = (float)row - b->y;
+            /* Shortest distance across the wrap seam too, so a blob drifting
+             * off one edge fades in across the other instead of popping. */
+            if (dx > (float)width * 0.5f) dx -= (float)width;
+            else if (dx < -(float)width * 0.5f) dx += (float)width;
+            if (dy > (float)height * 0.5f) dy -= (float)height;
+            else if (dy < -(float)height * 0.5f) dy += (float)height;
+            float dist_sq = dx * dx + dy * dy;
+            if (dist_sq > b->radius * b->radius) continue;
+            float falloff = smoothstep_falloff(1.0f - (sqrtf(dist_sq) / b->radius));
+            intensity_sum += falloff * b->brightness;
+        }
+
+        output[count].led_index = led;
+        /* _visible_: see the matching comment in pattern_bouncing_ball. */
+        rgb_t raw_color = color_interpolate_visible_soft_edge(background, blob_color, intensity_sum, GLOW_EDGE_BAND);
+        output[count].color = glow_smooth(led, raw_color);
         count++;
     }
     return count;
@@ -765,6 +985,7 @@ static const pattern_entry_t pattern_table[] = {
     {"theater_chase", pattern_theater_chase},
     {"heartbeat",     pattern_heartbeat},
     {"bouncing_ball", pattern_bouncing_ball},
+    {"lava",          pattern_lava},
     {NULL, NULL},
 };
 

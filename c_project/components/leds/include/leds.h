@@ -151,6 +151,26 @@ float leds_get_brightness(void);
 uint8_t leds_apply_brightness_curve(uint8_t value);
 
 /**
+ * True if the brightness curve is actually applied at render time (any
+ * configured strip requested it -- see g_brightness_curve in leds.c).
+ * leds_apply_brightness_curve() above applies the table unconditionally
+ * regardless of this flag; callers that need to know whether leds_show()
+ * itself will apply it (e.g. color_interpolate_visible() in
+ * lighting/colors.c) need this separately.
+ */
+bool leds_brightness_curve_enabled(void);
+
+/**
+ * What the strip will actually emit for a raw channel value, as a continuous
+ * float: the brightness curve (if enabled) and the global brightness scale,
+ * as leds_show() applies them, but unrounded and accepting a fractional
+ * input. Lets a pattern compare values in *displayed* units, where the
+ * curve makes one raw step at the dim end a much bigger visible change than
+ * one near the top; see patterns.c's glow_emit().
+ */
+float leds_displayed_level(float raw);
+
+/**
  * Initialize a single onboard RGB NeoPixel, bypassing the configured
  * strips entirely (used e.g. for boot-time IP-address flashing). Pass a
  * negative pin to use DEFAULT_ONBOARD_NEOPIXEL_PIN. Mirrors OnboardLED.

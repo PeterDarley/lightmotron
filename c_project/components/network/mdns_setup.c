@@ -54,12 +54,3 @@ esp_err_t mdns_setup_init(const char *hostname)
     ESP_LOGI(TAG, "mDNS initialized: %s.local", hostname);
     return ESP_OK;
 }
-
-esp_err_t mdns_setup_set_hostname(const char *hostname)
-{
-    esp_err_t ret = mdns_hostname_set(hostname);
-    if (ret == ESP_OK) {
-        ESP_LOGI(TAG, "mDNS hostname updated: %s.local", hostname);
-    }
-    return ret;
-}
