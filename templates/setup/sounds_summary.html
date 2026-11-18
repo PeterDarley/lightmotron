@@ -2,11 +2,13 @@
     {% if sounds %}
     <div class="mb-2">
         <strong>{{ sounds | length }} sound(s) configured</strong>
-        <ul class="list-unstyled mb-0 small text-muted">
+        <div class="d-flex flex-wrap gap-1 mt-1">
             {% for sound in sounds %}
-            <li>{{ sound.title }} (file {{ sound.file }})</li>
+            <button type="button" class="badge bg-secondary setup-item-btn"
+                    data-url="/sounds/edit" data-param="sound" data-item="{{ sound.title }}" data-title="Sounds"
+                    onclick="openSetupItem(this, event)">{{ sound.title }} <small>(file {{ sound.file }})</small></button>
             {% endfor %}
-        </ul>
+        </div>
     </div>
     {% else %}
     <div class="text-muted small">No sounds configured</div>

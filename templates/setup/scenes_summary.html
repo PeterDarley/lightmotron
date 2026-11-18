@@ -1,7 +1,9 @@
 {% if scenes %}
 <div class="d-flex flex-wrap gap-1 mb-0">
     {% for scene in scenes %}
-    <span class="badge bg-secondary">{{ scene.name }} <small>({{ scene.effect_count }})</small></span>
+    <button type="button" class="badge bg-secondary setup-item-btn"
+            data-url="/scenes/edit" data-param="scene" data-item="{{ scene.name }}" data-title="Scenes"
+            onclick="openSetupItem(this, event)">{{ scene.name }} <small>({{ scene.effect_count }})</small></button>
     {% endfor %}
 </div>
 {% else %}

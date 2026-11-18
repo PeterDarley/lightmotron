@@ -1,7 +1,9 @@
 {% if soundscapes %}
 <div class="d-flex flex-wrap gap-1 mb-0">
     {% for soundscape in soundscape_rows %}
-    <span class="badge bg-secondary">{{ soundscape.name }}</span>
+    <button type="button" class="badge bg-secondary setup-item-btn"
+            data-url="/soundscapes/edit" data-param="soundscape" data-item="{{ soundscape.name }}" data-title="Soundscapes"
+            onclick="openSetupItem(this, event)">{{ soundscape.name }}</button>
     {% endfor %}
 </div>
 <div class="summary-footer small text-muted">{{ soundscape_count }} soundscape{{ soundscape_plural_suffix }}</div>

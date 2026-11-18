@@ -1,5 +1,7 @@
 <div>
     <div class="small text-muted">Current model</div>
-    <div class="fw-bold">{{ current_model }}</div>
+    <button type="button" class="badge bg-secondary setup-item-btn fw-bold"
+            data-url="/models" data-title="Models"
+            onclick="openSetupItem(this, event)">{{ current_model }}</button>
     <div class="small text-muted">{{ model_count }} configured</div>
 </div>

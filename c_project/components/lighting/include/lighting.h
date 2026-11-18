@@ -75,7 +75,7 @@ typedef struct {
  */
 typedef struct {
     float x, y;
-    float angle;        /* degrees; fixed for the blob's lifetime */
+    float angle_offset; /* degrees off job->orientation; fixed for the blob's lifetime */
     float speed_factor; /* 0.5x-2.0x multiplier on job->speed, applied each tick so live speed edits take effect */
     float radius;       /* this blob's own glow radius */
     float brightness;   /* peak intensity: 0.5x-1.0x of its 1/blob_count share of full color */
@@ -107,9 +107,12 @@ typedef struct {
     int spacing;      /* theater_chase */
     float ball_radius; /* bouncing_ball: glow falloff radius, in grid cells */
     float speed;       /* bouncing_ball/lava: grid cells moved per second (higher is faster) */
-    /* For a 2D pattern only: the shape target_indices[] is laid out in
-     * (row * grid_width + col, value = LED index or -1 for a gap), set by
-     * range_topology_resolve(). Meaningless/0 for a 1D job. */
+    float orientation; /* degrees, 0 = rightward along each row, clockwise. Row patterns: the axis the
+                          effect runs along (0 = every row matches). Lava: drift direction.
+                          Bouncing ball: launch direction. */
+    /* The grid target_indices[] is laid out in (row * grid_width + col,
+     * value = LED index or -1 for a gap), set by effect_resolve_target().
+     * A plain (non-2D) target is a single row: grid_height == 1. */
     int grid_width;
     int grid_height;
     uint32_t start_tick;
@@ -130,6 +133,7 @@ typedef struct {
      * the trajectory can't be recomputed from the tick count and has to be
      * integrated and remembered. */
     float ball_x, ball_y, ball_angle;
+    float ball_aimed_at; /* job->orientation the ball was last aimed at */
     bool ball_init;
     /* pattern_lava's own persisted state: one entry per blob (see
      * lava_blob_t), initialized once on the job's first tick. */

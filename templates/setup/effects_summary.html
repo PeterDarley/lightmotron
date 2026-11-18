@@ -1,7 +1,9 @@
 {% if effect_names %}
 <div class="d-flex flex-wrap gap-1 mb-0">
     {% for effect_name in effect_names %}
-    <span class="badge bg-secondary">{{ effect_name }}</span>
+    <button type="button" class="badge bg-secondary setup-item-btn"
+            data-url="/effects/edit" data-param="effect" data-item="{{ effect_name }}" data-title="Effects"
+            onclick="openSetupItem(this, event)">{{ effect_name }}</button>
     {% endfor %}
 </div>
 {% else %}

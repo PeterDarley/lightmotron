@@ -216,6 +216,6 @@ http_response_t *view_named_range_topology_disable(http_request_t *req)
 
     cJSON *ctx = build_global_context();
     if (range_name && range_name[0]) add_topology_context(ctx, range_name);
-    cJSON_AddStringToObject(ctx, "message", "2D layout disabled -- this range is 1D again.");
+    cJSON_AddStringToObject(ctx, "message", "2D layout disabled -- effects now treat this range as a single row.");
     return webserver_render_response("setup/named_range_topology.html", ctx);
 }

@@ -37,7 +37,7 @@ static const int pattern_count = 17;
 static led_output_t phaser_left_buf[MAX_LEDS];
 static led_output_t phaser_right_buf[MAX_LEDS];
 
-int pattern_solid(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_solid(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                   led_output_t *output, int max_output)
 {
     (void)local_tick;
@@ -46,8 +46,8 @@ int pattern_solid(active_job_t *job, uint32_t local_tick, const rgb_t *current_c
     rgb_t color = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 255, 255};
     int count = 0;
 
-    for (int i = 0; i < job->target_count && count < max_output; i++) {
-        output[count].led_index = job->target_indices[i];
+    for (int i = 0; i < target_count && count < max_output; i++) {
+        output[count].led_index = targets[i];
         output[count].color = color;
         count++;
     }
@@ -55,7 +55,7 @@ int pattern_solid(active_job_t *job, uint32_t local_tick, const rgb_t *current_c
     return count;
 }
 
-int pattern_blink(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_blink(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                   led_output_t *output, int max_output)
 {
     (void)current_colors;
@@ -76,8 +76,8 @@ int pattern_blink(active_job_t *job, uint32_t local_tick, const rgb_t *current_c
     }
 
     int count = 0;
-    for (int i = 0; i < job->target_count && count < max_output; i++) {
-        output[count].led_index = job->target_indices[i];
+    for (int i = 0; i < target_count && count < max_output; i++) {
+        output[count].led_index = targets[i];
         output[count].color = color;
         count++;
     }
@@ -85,7 +85,7 @@ int pattern_blink(active_job_t *job, uint32_t local_tick, const rgb_t *current_c
     return count;
 }
 
-int pattern_pulse(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_pulse(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                   led_output_t *output, int max_output)
 {
     (void)current_colors;
@@ -105,8 +105,8 @@ int pattern_pulse(active_job_t *job, uint32_t local_tick, const rgb_t *current_c
     }
 
     int count = 0;
-    for (int i = 0; i < job->target_count && count < max_output; i++) {
-        output[count].led_index = job->target_indices[i];
+    for (int i = 0; i < target_count && count < max_output; i++) {
+        output[count].led_index = targets[i];
         output[count].color = color;
         count++;
     }
@@ -114,7 +114,7 @@ int pattern_pulse(active_job_t *job, uint32_t local_tick, const rgb_t *current_c
     return count;
 }
 
-int pattern_fade_in(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_fade_in(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                     led_output_t *output, int max_output)
 {
     (void)current_colors;
@@ -129,8 +129,8 @@ int pattern_fade_in(active_job_t *job, uint32_t local_tick, const rgb_t *current
     rgb_t color = color_interpolate(color_a, color_b, factor);
 
     int count = 0;
-    for (int i = 0; i < job->target_count && count < max_output; i++) {
-        output[count].led_index = job->target_indices[i];
+    for (int i = 0; i < target_count && count < max_output; i++) {
+        output[count].led_index = targets[i];
         output[count].color = color;
         count++;
     }
@@ -138,7 +138,7 @@ int pattern_fade_in(active_job_t *job, uint32_t local_tick, const rgb_t *current
     return count;
 }
 
-int pattern_breathe(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_breathe(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                     led_output_t *output, int max_output)
 {
     (void)current_colors;
@@ -155,8 +155,8 @@ int pattern_breathe(active_job_t *job, uint32_t local_tick, const rgb_t *current
     rgb_t color = color_interpolate(color_a, color_b, factor);
 
     int count = 0;
-    for (int i = 0; i < job->target_count && count < max_output; i++) {
-        output[count].led_index = job->target_indices[i];
+    for (int i = 0; i < target_count && count < max_output; i++) {
+        output[count].led_index = targets[i];
         output[count].color = color;
         count++;
     }
@@ -188,13 +188,12 @@ static float wave_head_position(int num_leds, int cycle_ticks, int phase, bool r
  * color1/color2 by one step; LEDs under a head (or its sub-pixel neighbor)
  * are brightened toward color2.
  */
-static int render_wave(const active_job_t *job, const rgb_t *current_colors,
+static int render_wave(const int *targets, int target_count, const rgb_t *current_colors,
                         const float *head_positions, int head_count,
                         int width, float ticks_per_led,
                         rgb_t color1, rgb_t color2, bool reverse,
                         led_output_t *output, int max_output)
 {
-    int target_count = job->target_count;
     if (target_count > max_output) target_count = max_output;
 
     float fade_ticks = width * ticks_per_led;
@@ -221,7 +220,7 @@ static int render_wave(const active_job_t *job, const rgb_t *current_colors,
         if (b < lo_b) b = (float)lo_b;
         if (b > hi_b) b = (float)hi_b;
 
-        output[i].led_index = job->target_indices[i];
+        output[i].led_index = targets[i];
         output[i].color = (rgb_t){ (uint8_t)r, (uint8_t)g, (uint8_t)b };
     }
 
@@ -249,19 +248,19 @@ static int render_wave(const active_job_t *job, const rgb_t *current_colors,
         for (int offset = 0; offset < fill_count; offset++) {
             int fill_idx = !reverse ? head_index - offset : head_index + offset;
             if (fill_idx >= 0 && fill_idx < target_count) {
-                output[fill_idx].led_index = job->target_indices[fill_idx];
+                output[fill_idx].led_index = targets[fill_idx];
                 output[fill_idx].color = color2;
             }
         }
 
         if (!reverse) {
             if (head_index + 1 < target_count && sub_position > 0.0f) {
-                output[head_index + 1].led_index = job->target_indices[head_index + 1];
+                output[head_index + 1].led_index = targets[head_index + 1];
                 output[head_index + 1].color = color_interpolate(color1, color2, sub_position);
             }
         } else {
             if (head_index - 1 >= 0 && sub_position > 0.0f) {
-                output[head_index - 1].led_index = job->target_indices[head_index - 1];
+                output[head_index - 1].led_index = targets[head_index - 1];
                 output[head_index - 1].color = color_interpolate(color1, color2, sub_position);
             }
         }
@@ -285,7 +284,7 @@ static int phase_from_tick_minus_one(uint32_t local_tick, int modulus)
     return (int)phase;
 }
 
-int pattern_wave(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_wave(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                  led_output_t *output, int max_output)
 {
     int number = job->number > 0 ? job->number : 1;
@@ -294,7 +293,7 @@ int pattern_wave(active_job_t *job, uint32_t local_tick, const rgb_t *current_co
     rgb_t color1 = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 255, 255};
     rgb_t color2 = job->color_count > 1 ? job->colors[1] : (rgb_t){0, 0, 0};
 
-    int num_leds = job->target_count;
+    int num_leds = target_count;
     int cycle_ticks = job->duration > 0 ? job->duration : 40;
     int phase = phase_from_tick_minus_one(local_tick, cycle_ticks);
     float ticks_per_led = (float)cycle_ticks / (float)(num_leds > 1 ? num_leds - 1 : 1);
@@ -313,18 +312,18 @@ int pattern_wave(active_job_t *job, uint32_t local_tick, const rgb_t *current_co
         head_positions[p] = wave_head_position(num_leds, cycle_ticks, peak_phase, reverse);
     }
 
-    return render_wave(job, current_colors, head_positions, head_count, width, ticks_per_led,
+    return render_wave(targets, target_count, current_colors, head_positions, head_count, width, ticks_per_led,
                         color1, color2, reverse, output, max_output);
 }
 
-int pattern_cylon(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_cylon(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                   led_output_t *output, int max_output)
 {
     int width = job->width > 0 ? job->width : 5;
     rgb_t color1 = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 255, 255};
     rgb_t color2 = job->color_count > 1 ? job->colors[1] : (rgb_t){0, 0, 0};
 
-    int num_leds = job->target_count;
+    int num_leds = target_count;
     int one_way_ticks = job->duration > 0 ? job->duration : 40;
     int cycle_ticks = one_way_ticks * 2;
     int phase = phase_from_tick_minus_one(local_tick, cycle_ticks);
@@ -340,18 +339,18 @@ int pattern_cylon(active_job_t *job, uint32_t local_tick, const rgb_t *current_c
         head_position = wave_head_position(num_leds, one_way_ticks, phase - one_way_ticks, true);
     }
 
-    return render_wave(job, current_colors, &head_position, 1, width, ticks_per_led,
+    return render_wave(targets, target_count, current_colors, &head_position, 1, width, ticks_per_led,
                         color1, color2, reverse, output, max_output);
 }
 
-int pattern_phaser_strip(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_phaser_strip(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                          led_output_t *output, int max_output)
 {
     int width = job->width > 0 ? job->width : 5;
     rgb_t color1 = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 255, 255};
     rgb_t color2 = job->color_count > 1 ? job->colors[1] : (rgb_t){0, 0, 0};
 
-    int num_leds = job->target_count;
+    int num_leds = target_count;
     if (num_leds < 3) return 0;
 
     int cycle_ticks = job->duration > 0 ? job->duration : 40;
@@ -385,9 +384,9 @@ int pattern_phaser_strip(active_job_t *job, uint32_t local_tick, const rgb_t *cu
             right_pos = (float)meet_index;
         }
 
-        int n = render_wave(job, current_colors, &left_pos, 1, width, ticks_per_led,
+        int n = render_wave(targets, target_count, current_colors, &left_pos, 1, width, ticks_per_led,
                              color1, color2, false, phaser_left_buf, MAX_LEDS);
-        render_wave(job, current_colors, &right_pos, 1, width, ticks_per_led,
+        render_wave(targets, target_count, current_colors, &right_pos, 1, width, ticks_per_led,
                     color1, color2, true, phaser_right_buf, MAX_LEDS);
 
         if (n > max_output) n = max_output;
@@ -402,13 +401,13 @@ int pattern_phaser_strip(active_job_t *job, uint32_t local_tick, const rgb_t *cu
     int fade_phase = phase - cycle_ticks;
     if (fade_phase < fade_ticks - 1) {
         float pos = (float)meet_index;
-        return render_wave(job, current_colors, &pos, 1, width, ticks_per_led,
+        return render_wave(targets, target_count, current_colors, &pos, 1, width, ticks_per_led,
                             color1, color2, false, output, max_output);
     }
 
     int count = 0;
     for (int i = 0; i < num_leds && count < max_output; i++) {
-        output[count].led_index = job->target_indices[i];
+        output[count].led_index = targets[i];
         output[count].color = color1;
         count++;
     }
@@ -422,12 +421,12 @@ int pattern_phaser_strip(active_job_t *job, uint32_t local_tick, const rgb_t *cu
  * Python per-tick math and defaults exactly.
  * ------------------------------------------------------------------- */
 
-int pattern_rainbow(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_rainbow(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                     led_output_t *output, int max_output)
 {
     (void)current_colors;
 
-    int num_leds = job->target_count;
+    int num_leds = target_count;
     if (num_leds == 0) return 0;
 
     int cycle_ticks = job->duration > 0 ? job->duration : 80;
@@ -441,19 +440,19 @@ int pattern_rainbow(active_job_t *job, uint32_t local_tick, const rgb_t *current
     int count = 0;
     for (int i = 0; i < num_leds && count < max_output; i++) {
         float hue = base_hue + ((float)i / (float)num_leds) * (float)repeats;
-        output[count].led_index = job->target_indices[i];
+        output[count].led_index = targets[i];
         output[count].color = color_from_hsv(hue, saturation, 1.0f);
         count++;
     }
     return count;
 }
 
-int pattern_color_wipe(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_color_wipe(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                        led_output_t *output, int max_output)
 {
     (void)current_colors;
 
-    int num_leds = job->target_count;
+    int num_leds = target_count;
     if (num_leds == 0) return 0;
 
     rgb_t color_a = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 255, 255};
@@ -475,7 +474,7 @@ int pattern_color_wipe(active_job_t *job, uint32_t local_tick, const rgb_t *curr
 
     int count = 0;
     for (int i = 0; i < num_leds && count < max_output; i++) {
-        output[count].led_index = job->target_indices[i];
+        output[count].led_index = targets[i];
         output[count].color = (i < filled) ? primary : background;
         count++;
     }
@@ -489,13 +488,13 @@ int pattern_color_wipe(active_job_t *job, uint32_t local_tick, const rgb_t *curr
 static uint8_t fire_heat[MAX_LEDS];
 static uint8_t fire_scratch[MAX_LEDS];
 
-int pattern_fire(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_fire(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                  led_output_t *output, int max_output)
 {
     (void)local_tick;
     (void)current_colors;
 
-    int num_leds = job->target_count;
+    int num_leds = target_count;
     if (num_leds == 0) return 0;
 
     int cooling = job->cooling;
@@ -503,7 +502,7 @@ int pattern_fire(active_job_t *job, uint32_t local_tick, const rgb_t *current_co
 
     /* Gather this range's heat into a contiguous scratch array (target order). */
     for (int i = 0; i < num_leds; i++) {
-        int idx = job->target_indices[i];
+        int idx = targets[i];
         fire_scratch[i] = (idx >= 0 && idx < MAX_LEDS) ? fire_heat[idx] : 0;
     }
 
@@ -529,7 +528,7 @@ int pattern_fire(active_job_t *job, uint32_t local_tick, const rgb_t *current_co
     /* Write heat back and emit colors. */
     int count = 0;
     for (int i = 0; i < num_leds && count < max_output; i++) {
-        int idx = job->target_indices[i];
+        int idx = targets[i];
         if (idx >= 0 && idx < MAX_LEDS) fire_heat[idx] = fire_scratch[i];
         output[count].led_index = idx;
         output[count].color = color_heat(fire_scratch[i]);
@@ -538,12 +537,12 @@ int pattern_fire(active_job_t *job, uint32_t local_tick, const rgb_t *current_co
     return count;
 }
 
-int pattern_gradient(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_gradient(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                      led_output_t *output, int max_output)
 {
     (void)current_colors;
 
-    int num_leds = job->target_count;
+    int num_leds = target_count;
     if (num_leds == 0) return 0;
 
     /* gradient uses all provided colors (min 2), looping around. */
@@ -564,19 +563,19 @@ int pattern_gradient(active_job_t *job, uint32_t local_tick, const rgb_t *curren
         int next = (index + 1) % segments;
         rgb_t ca = index < job->color_count ? job->colors[index] : (rgb_t){255, 255, 255};
         rgb_t cb = next < job->color_count ? job->colors[next] : (rgb_t){0, 0, 0};
-        output[count].led_index = job->target_indices[i];
+        output[count].led_index = targets[i];
         output[count].color = color_interpolate(ca, cb, scaled - floorf(scaled));
         count++;
     }
     return count;
 }
 
-int pattern_warp_pulse(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_warp_pulse(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                        led_output_t *output, int max_output)
 {
     (void)current_colors;
 
-    int num_leds = job->target_count;
+    int num_leds = target_count;
     if (num_leds == 0) return 0;
 
     rgb_t foreground = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 255, 255};
@@ -598,19 +597,19 @@ int pattern_warp_pulse(active_job_t *job, uint32_t local_tick, const rgb_t *curr
         } else {
             color = background;
         }
-        output[count].led_index = job->target_indices[i];
+        output[count].led_index = targets[i];
         output[count].color = color;
         count++;
     }
     return count;
 }
 
-int pattern_theater_chase(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_theater_chase(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                           led_output_t *output, int max_output)
 {
     (void)current_colors;
 
-    int num_leds = job->target_count;
+    int num_leds = target_count;
     if (num_leds == 0) return 0;
 
     rgb_t dot = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 255, 255};
@@ -625,19 +624,19 @@ int pattern_theater_chase(active_job_t *job, uint32_t local_tick, const rgb_t *c
     int count = 0;
     for (int i = 0; i < num_leds && count < max_output; i++) {
         int position = ((i - step) % spacing + spacing) % spacing;
-        output[count].led_index = job->target_indices[i];
+        output[count].led_index = targets[i];
         output[count].color = (position < dot_width) ? dot : background;
         count++;
     }
     return count;
 }
 
-int pattern_heartbeat(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_heartbeat(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                       led_output_t *output, int max_output)
 {
     (void)current_colors;
 
-    int num_leds = job->target_count;
+    int num_leds = target_count;
     if (num_leds == 0) return 0;
 
     rgb_t beat = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 255, 255};
@@ -658,7 +657,7 @@ int pattern_heartbeat(active_job_t *job, uint32_t local_tick, const rgb_t *curre
 
     int count = 0;
     for (int i = 0; i < num_leds && count < max_output; i++) {
-        output[count].led_index = job->target_indices[i];
+        output[count].led_index = targets[i];
         output[count].color = color;
         count++;
     }
@@ -730,8 +729,9 @@ static rgb_t glow_smooth(int led_index, rgb_t raw)
 }
 
 /*
- * A single LED "ball" bounces around a 2D-enabled named range's own grid
- * (see range_topology.h), elastically off the virtual grid's edges --
+ * A single LED "ball" bounces around the target's grid (a 2D range's own
+ * layout, or a single row for any other target -- see
+ * effect_resolve_target()), elastically off the virtual grid's edges --
  * including gap rows/columns that have no real LED, since the ball moves
  * through full grid space and just doesn't light up a cell that has
  * nothing wired there. Each bounce also nudges the ball's direction by a
@@ -747,20 +747,18 @@ static rgb_t glow_smooth(int led_index, rgb_t raw)
  * falloff from the ball's (fractional) center, so the glow interpolates
  * between LEDs too.
  *
- * job->target_indices here is a dense row-major grid (job->target_count ==
- * job->grid_width * job->grid_height): target_indices[row*width+col] is
- * that cell's real LED index, or -1 for a gap. Built by
- * range_topology_resolve() in effects.c's resolve_target() whenever the
- * pattern is 2D (see pattern_is_2d()).
+ * targets here is a dense row-major grid (target_count ==
+ * job->grid_width * job->grid_height): targets[row*width+col] is that
+ * cell's real LED index, or -1 for a gap. Built by effect_resolve_target().
  */
-int pattern_bouncing_ball(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_bouncing_ball(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                           led_output_t *output, int max_output)
 {
     (void)current_colors;
 
     int width = job->grid_width;
     int height = job->grid_height;
-    if (width <= 0 || height <= 0 || job->target_count == 0) return 0;
+    if (width <= 0 || height <= 0 || target_count == 0) return 0;
 
     rgb_t color = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 255, 255};
     rgb_t background = job->color_count > 1 ? job->colors[1] : (rgb_t){0, 0, 0};
@@ -774,17 +772,33 @@ int pattern_bouncing_ball(active_job_t *job, uint32_t local_tick, const rgb_t *c
     if (!job->ball_init) {
         job->ball_x = max_x / 2.0f;
         job->ball_y = max_y / 2.0f;
-        /* Arbitrary non-axis-aligned start so it doesn't just trace the
-         * same horizontal/vertical/diagonal line back and forth forever
-         * before its first bounce (and first random jitter) occurs. */
-        job->ball_angle = 37.0f;
         job->ball_init = true;
+        job->ball_aimed_at = job->orientation + 1.0f; /* force the aim below */
+    }
+    /* The ball launches in the effect's orientation; changing the
+     * orientation (live edit) re-aims it from wherever it is now. */
+    if (job->orientation != job->ball_aimed_at) {
+        job->ball_angle = job->orientation;
+        job->ball_aimed_at = job->orientation;
     }
 
     if (local_tick > 0) {
         float rad = job->ball_angle * (float)M_PI / 180.0f;
-        float nx = job->ball_x + cosf(rad) * step;
-        float ny = job->ball_y + sinf(rad) * step;
+        float dir_x = cosf(rad);
+        float dir_y = sinf(rad);
+        /* On a single row (or column) there's no room to move along the
+         * flat axis: put the whole step along the other one, so the ball
+         * ping-pongs at full speed instead of bouncing off the flat axis
+         * every tick. */
+        if (height == 1) {
+            dir_x = width > 1 ? (dir_x >= 0.0f ? 1.0f : -1.0f) : 0.0f;
+            dir_y = 0.0f;
+        } else if (width == 1) {
+            dir_x = 0.0f;
+            dir_y = dir_y >= 0.0f ? 1.0f : -1.0f;
+        }
+        float nx = job->ball_x + dir_x * step;
+        float ny = job->ball_y + dir_y * step;
         bool bounced = false;
 
         if (nx < 0.0f || nx > max_x) {
@@ -820,8 +834,8 @@ int pattern_bouncing_ball(active_job_t *job, uint32_t local_tick, const rgb_t *c
      * the background color explicitly instead of skipping out-of-range
      * cells. */
     int count = 0;
-    for (int cell = 0; cell < job->target_count && count < max_output; cell++) {
-        int led = job->target_indices[cell];
+    for (int cell = 0; cell < target_count && count < max_output; cell++) {
+        int led = targets[cell];
         if (led < 0) continue; /* gap cell -- nothing wired here */
 
         int row = cell / width;
@@ -844,11 +858,10 @@ int pattern_bouncing_ball(active_job_t *job, uint32_t local_tick, const rgb_t *c
 }
 
 /*
- * A handful of dim blobs of varying size and speed drift across a
- * 2D-enabled named range's own grid, in roughly the same direction (each
- * blob's own heading is picked once, at job start, as a shared random base
- * heading plus its own -10..+10 degree offset -- not rejittered per
- * bounce, since blobs don't bounce here: they wrap around the grid's
+ * A handful of dim blobs of varying size and speed drift across the
+ * target's grid, in roughly the same direction (each blob heads in the
+ * effect's orientation plus its own fixed -10..+10 degree offset -- not
+ * rejittered per bounce, since blobs don't bounce here: they wrap around the grid's
  * edges, which reads as continuous drifting rather than a billiard-ball
  * bounce, a better fit for a lava-lamp look). Blobs blend additively where
  * they overlap, so each blob's own peak brightness (at its own center) is
@@ -864,17 +877,17 @@ int pattern_bouncing_ball(active_job_t *job, uint32_t local_tick, const rgb_t *c
  * speed; each LED's brightness is a distance-based falloff from a blob's
  * (fractional) center, so the glow interpolates between LEDs too.
  *
- * job->target_indices here is the same dense row-major grid described on
+ * targets here is the same dense row-major grid described on
  * pattern_bouncing_ball above.
  */
-int pattern_lava(active_job_t *job, uint32_t local_tick, const rgb_t *current_colors,
+int pattern_lava(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
                   led_output_t *output, int max_output)
 {
     (void)current_colors;
 
     int width = job->grid_width;
     int height = job->grid_height;
-    if (width <= 0 || height <= 0 || job->target_count == 0) return 0;
+    if (width <= 0 || height <= 0 || target_count == 0) return 0;
 
     rgb_t blob_color = job->color_count > 0 ? job->colors[0] : (rgb_t){255, 80, 0};
     rgb_t background = job->color_count > 1 ? job->colors[1] : (rgb_t){0, 0, 0};
@@ -885,13 +898,11 @@ int pattern_lava(active_job_t *job, uint32_t local_tick, const rgb_t *current_co
     float brightness_share = 1.0f / (float)blob_count; /* each blob's slice of full brightness */
 
     if (!job->lava_init) {
-        float base_angle = (float)(rand() % 360);
         for (int i = 0; i < MAX_LAVA_BLOBS; i++) {
             lava_blob_t *b = &job->lava_blobs[i];
             b->x = (float)(rand() % width);
             b->y = (float)(rand() % height);
-            float jitter = ((float)(rand() % 2001) / 100.0f) - 10.0f; /* -10.00..+10.00 degrees */
-            b->angle = base_angle + jitter;
+            b->angle_offset = ((float)(rand() % 2001) / 100.0f) - 10.0f; /* -10.00..+10.00 degrees */
             b->speed_factor = 0.5f + ((float)(rand() % 151) / 100.0f); /* 0.5x - 2.0x -- "various speeds" */
             float size_factor = 0.4f + ((float)(rand() % 61) / 100.0f); /* 0.4x - 1.0x -- "various sizes" */
             b->radius = max_radius * size_factor;
@@ -907,7 +918,9 @@ int pattern_lava(active_job_t *job, uint32_t local_tick, const rgb_t *current_co
              * speed edit takes effect immediately. */
             float step = (base_speed * b->speed_factor) / ANIMATION_TICKS_PER_SECOND; /* fraction of a cell moved this tick */
 
-            float rad = b->angle * (float)M_PI / 180.0f;
+            /* Heading from job->orientation every tick, so a live edit turns
+             * the drift immediately. */
+            float rad = (job->orientation + b->angle_offset) * (float)M_PI / 180.0f;
             float nx = b->x + cosf(rad) * step;
             float ny = b->y + sinf(rad) * step;
             /* Wrap (not bounce) so every blob keeps drifting in its own
@@ -927,8 +940,8 @@ int pattern_lava(active_job_t *job, uint32_t local_tick, const rgb_t *current_co
     /* Every real LED in the grid gets an output entry each tick, lit or
      * not -- see pattern_bouncing_ball's comment on why that's required. */
     int count = 0;
-    for (int cell = 0; cell < job->target_count && count < max_output; cell++) {
-        int led = job->target_indices[cell];
+    for (int cell = 0; cell < target_count && count < max_output; cell++) {
+        int led = targets[cell];
         if (led < 0) continue; /* gap cell -- nothing wired here */
 
         int row = cell / width;

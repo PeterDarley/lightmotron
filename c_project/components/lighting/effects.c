@@ -25,25 +25,23 @@ static void resolve_colors(const cJSON *colors_array, active_job_t *job)
     }
 }
 
-static void resolve_target(const char *target_spec, active_job_t *job)
+void effect_resolve_target(const char *target_spec, active_job_t *job)
 {
     job->target_count = 0;
+    job->grid_width = 0;
+    job->grid_height = 0;
     if (!target_spec) return;
 
-    /* job->pattern_name is already set by the time this runs (effect_resolve()
-     * fills it in before calling resolve_target()). A 2D pattern's target
-     * must be "named:RangeName" where that range has a 2D topology set up
-     * (see range_topology.h) -- its own members laid out into rows, not a
-     * global grid. target_indices then holds that range's own LED indices
-     * in row-major grid order (-1 for a gap cell), and job->grid_width/
-     * grid_height describe the shape. */
-    if (pattern_is_2d(job->pattern_name)) {
-        if (strncmp(target_spec, "named:", 6) == 0) {
-            range_topology_resolve(target_spec + 6, job);
-        }
+    /* A single "named:X" where X has a 2D layout resolves to that range's own
+     * grid (see range_topology.h). Anything else -- a plain range, "all",
+     * numbers, a comma list -- is a 1-row grid in the spec's own order. */
+    if (strncmp(target_spec, "named:", 6) == 0 && !strchr(target_spec, ',') &&
+        range_topology_resolve(target_spec + 6, job)) {
         return;
     }
     job->target_count = target_spec_resolve(target_spec, job->target_indices, MAX_LEDS);
+    job->grid_width = job->target_count;
+    job->grid_height = job->target_count > 0 ? 1 : 0;
 }
 
 static void resolve_filters(const cJSON *filters_array, const cJSON *filters_dict, active_job_t *job)
@@ -107,9 +105,10 @@ void effect_resolve(const cJSON *effect_def, const cJSON *filters_dict, active_j
     job->spacing = json_get_int(effect_def, "spacing", 3);
     job->ball_radius = (float)json_get_double(effect_def, "ball_radius", 2.0);
     job->speed = (float)json_get_double(effect_def, "speed", 5.0);
+    job->orientation = (float)json_get_double(effect_def, "orientation", 0.0);
 
     const char *target = json_get_string(effect_def, "target", NULL);
-    resolve_target(target, job);
+    effect_resolve_target(target, job);
 
     cJSON *colors = json_get_array(effect_def, "colors");
     resolve_colors(colors, job);

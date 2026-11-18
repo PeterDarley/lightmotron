@@ -317,6 +317,29 @@
                 <small class="text-muted">How far the glow reaches from the ball, in grid cells. Brightness falls off to 0 at this distance.</small>
             </div>
             {% endif %}
+            {% if param == "orientation" %}
+            <div class="rounded border p-3 mb-2 effect-optional-card">
+                <label class="form-label mb-1" for="orientation_value">Orientation</label>
+                <div class="d-flex align-items-center gap-3">
+                    <svg id="orientation_dial" viewBox="0 0 100 100" width="96" height="96"
+                         role="slider" aria-label="Orientation" aria-valuemin="0" aria-valuemax="359" tabindex="0"
+                         style="cursor: pointer; touch-action: none; flex-shrink: 0;">
+                        <circle cx="50" cy="50" r="40" fill="none" stroke="currentColor" stroke-opacity="0.25" stroke-width="6"></circle>
+                        <line id="orientation_needle" x1="50" y1="50" x2="90" y2="50"
+                              stroke="currentColor" stroke-width="3" stroke-linecap="round"></line>
+                        <circle cx="50" cy="50" r="3" fill="currentColor"></circle>
+                        <circle id="orientation_knob" cx="90" cy="50" r="7" fill="var(--bs-primary, #0d6efd)"></circle>
+                    </svg>
+                    <div class="input-group input-group-sm" style="width: 110px;">
+                        <input type="number" class="form-control" id="orientation_value" min="0" max="359" step="1"
+                               oninput="orientationInputChanged(this.value)">
+                        <span class="input-group-text">&deg;</span>
+                    </div>
+                </div>
+                <input type="hidden" name="param_orientation" id="param_orientation" value="{{ param_val_orientation }}">
+                <small class="text-muted">Direction the effect runs or moves: 0&deg; points right, 90&deg; points down. Strip effects run along that axis (at 0&deg; every row of a 2D range matches); lava drifts that way; the ball launches that way. Drag the dial (hold Shift to snap to 15&deg;) or type a value.</small>
+            </div>
+            {% endif %}
             {% endfor %}
         </div>
         {% endif %}
@@ -450,6 +473,68 @@ if (document.getElementById('param_speed')) {
     var initialSpeed = parseFloat(document.getElementById('param_speed').value) || 5.0;
     document.getElementById('speed_slider').value = speedToSliderPos(initialSpeed);
 }
+
+// Orientation dial: 0 degrees points right (the effect runs left-to-right
+// along each row), angles increase clockwise, matching how the firmware
+// projects grid cells (col*cos + row*sin, with rows counting downward).
+function setOrientation(deg) {
+    var d = Math.round(parseFloat(deg));
+    if (isNaN(d)) d = 0;
+    d = ((d % 360) + 360) % 360;
+    var rad = d * Math.PI / 180;
+    var x = 50 + 40 * Math.cos(rad);
+    var y = 50 + 40 * Math.sin(rad);
+    var knob = document.getElementById('orientation_knob');
+    var needle = document.getElementById('orientation_needle');
+    knob.setAttribute('cx', x);
+    knob.setAttribute('cy', y);
+    needle.setAttribute('x2', x);
+    needle.setAttribute('y2', y);
+    document.getElementById('orientation_dial').setAttribute('aria-valuenow', d);
+    document.getElementById('param_orientation').value = d;
+    var input = document.getElementById('orientation_value');
+    if (document.activeElement !== input) input.value = d;
+}
+
+function orientationInputChanged(value) {
+    if (value === '') return;
+    setOrientation(value);
+}
+
+(function initOrientationDial() {
+    var dial = document.getElementById('orientation_dial');
+    if (!dial) return;
+
+    function fromPointer(e) {
+        var box = dial.getBoundingClientRect();
+        var deg = Math.atan2(e.clientY - (box.top + box.height / 2),
+                             e.clientX - (box.left + box.width / 2)) * 180 / Math.PI;
+        if (e.shiftKey) {
+            deg = Math.round(deg / 15) * 15;
+        } else {
+            // Soft snap onto the eight compass directions.
+            var nearest = Math.round(deg / 45) * 45;
+            if (Math.abs(deg - nearest) < 4) deg = nearest;
+        }
+        setOrientation(deg);
+    }
+
+    dial.addEventListener('pointerdown', function(e) {
+        dial.setPointerCapture(e.pointerId);
+        fromPointer(e);
+    });
+    dial.addEventListener('pointermove', function(e) {
+        if (dial.hasPointerCapture(e.pointerId)) fromPointer(e);
+    });
+    dial.addEventListener('keydown', function(e) {
+        var step = e.shiftKey ? 15 : 1;
+        var current = parseFloat(document.getElementById('param_orientation').value) || 0;
+        if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { setOrientation(current + step); e.preventDefault(); }
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { setOrientation(current - step); e.preventDefault(); }
+    });
+
+    setOrientation(document.getElementById('param_orientation').value || 0);
+})();
 
 if (document.getElementById('param_duration')) {
     updateTickControl('duration', parseInt(document.getElementById('param_duration').value) || 40);

@@ -16,6 +16,7 @@
 
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 
 static const char *TAG = "lighting";
 
@@ -38,8 +39,99 @@ static bool initialized = false;
 
 /* Pre-allocated buffers for tick processing (avoids per-frame stack/heap alloc) */
 static led_output_t tick_output_buf[MAX_LEDS];
+static led_output_t tick_expanded_buf[MAX_LEDS];
 static rgb_t tick_filter_buf[MAX_LEDS];
 static rgb_t tick_pattern_current_buf[MAX_LEDS];
+
+/* --- Row view ---
+ * A row pattern (pattern_is_2d() false) computes one color per position
+ * along a single axis. On a grid, that axis is the rows rotated by
+ * job->orientation degrees: each cell's position is its projection
+ * col*cos + row*sin, rounded to a whole position. The pattern runs once over
+ * those positions -- each represented by the first real LED that lands on
+ * it -- and every cell then takes its position's color. At 0 degrees a
+ * position is simply a column, so every row matches.
+ *
+ * Static scratch, shared by all jobs: the tick holds lighting_mutex and
+ * processes one job at a time, and the view is rebuilt for each job. */
+static int row_view_targets[MAX_LEDS];         /* position -> representative LED (-1 = none) */
+static int16_t row_view_position_of_cell[MAX_LEDS];
+static int16_t row_view_position_of_led[MAX_LEDS]; /* only valid for representative LEDs */
+static rgb_t row_view_color[MAX_LEDS];
+static bool row_view_color_set[MAX_LEDS];
+static int row_view_positions;
+
+static int build_row_view(const active_job_t *job)
+{
+    int width = job->grid_width > 0 ? job->grid_width : job->target_count;
+    int cells = job->target_count;
+    row_view_positions = 0;
+    if (width <= 0 || cells <= 0) return 0;
+
+    float rad = job->orientation * 3.14159265f / 180.0f;
+    float dx = cosf(rad), dy = sinf(rad);
+    /* cosf/sinf of a right angle is ~1e-8, not 0: snap so 90/180/270 project
+     * exactly onto whole positions. */
+    if (fabsf(dx) < 1e-4f) dx = 0.0f;
+    if (fabsf(dy) < 1e-4f) dy = 0.0f;
+
+    float lo = 0.0f, hi = 0.0f;
+    for (int cell = 0; cell < cells; cell++) {
+        float p = (float)(cell % width) * dx + (float)(cell / width) * dy;
+        if (cell == 0 || p < lo) lo = p;
+        if (cell == 0 || p > hi) hi = p;
+    }
+
+    int positions = (int)floorf(hi - lo + 0.5f) + 1;
+    if (positions > MAX_LEDS) positions = MAX_LEDS;
+    for (int i = 0; i < positions; i++) row_view_targets[i] = -1;
+
+    for (int cell = 0; cell < cells; cell++) {
+        float p = (float)(cell % width) * dx + (float)(cell / width) * dy;
+        int pos = (int)floorf(p - lo + 0.5f);
+        if (pos < 0) pos = 0;
+        if (pos >= positions) pos = positions - 1;
+        row_view_position_of_cell[cell] = (int16_t)pos;
+
+        int led = job->target_indices[cell];
+        if (led >= 0 && led < MAX_LEDS && row_view_targets[pos] < 0) {
+            row_view_targets[pos] = led;
+            row_view_position_of_led[led] = (int16_t)pos;
+        }
+    }
+    row_view_positions = positions;
+    return positions;
+}
+
+/* Copies each position's color from a row-view pattern output onto every
+ * grid cell at that position. Must follow build_row_view() for the same
+ * job. Returns the number of entries in `expanded`. */
+static int expand_row_view(const active_job_t *job, const led_output_t *view_out, int view_count,
+                           led_output_t *expanded)
+{
+    int positions = row_view_positions;
+    for (int i = 0; i < positions; i++) row_view_color_set[i] = false;
+
+    for (int o = 0; o < view_count; o++) {
+        int led = view_out[o].led_index;
+        if (led < 0 || led >= MAX_LEDS) continue;
+        int pos = row_view_position_of_led[led];
+        if (pos < 0 || pos >= positions || row_view_targets[pos] != led) continue;
+        row_view_color[pos] = view_out[o].color;
+        row_view_color_set[pos] = true;
+    }
+
+    int count = 0;
+    for (int cell = 0; cell < job->target_count && count < MAX_LEDS; cell++) {
+        int led = job->target_indices[cell];
+        int pos = row_view_position_of_cell[cell];
+        if (led < 0 || led >= MAX_LEDS || !row_view_color_set[pos]) continue;
+        expanded[count].led_index = led;
+        expanded[count].color = row_view_color[pos];
+        count++;
+    }
+    return count;
+}
 
 esp_err_t lighting_init(void)
 {
@@ -181,17 +273,7 @@ static void resolve_job_entry(const cJSON *job_entry, const cJSON *effects_dict,
         }
         /* Override with inline params */
         const char *target = json_get_string(job_entry, "target", NULL);
-        if (target) {
-            if (pattern_is_2d(job->pattern_name)) {
-                if (strncmp(target, "named:", 6) == 0) {
-                    range_topology_resolve(target + 6, job);
-                } else {
-                    job->target_count = 0;
-                }
-            } else {
-                job->target_count = target_spec_resolve(target, job->target_indices, MAX_LEDS);
-            }
-        }
+        if (target) effect_resolve_target(target, job);
         int cycles = json_get_int(job_entry, "cycles", -1);
         if (cycles >= 0) job->cycles = cycles;
 
@@ -274,13 +356,16 @@ static void merge_job_definition(active_job_t *job, active_job_t *fresh)
     job->spacing = fresh->spacing;
     job->ball_radius = fresh->ball_radius;
     job->speed = fresh->speed;
+    job->orientation = fresh->orientation;
 
     /* A job that already adopted its predecessor's target at runtime
      * (inherit_target) keeps that; otherwise take the freshly resolved one
-     * (covers edits to named ranges too). */
+     * (covers edits to named ranges and their 2D layouts too). */
     if (!(job->inherit_target && !job->after_pending)) {
         memcpy(job->target_indices, fresh->target_indices, sizeof(job->target_indices));
         job->target_count = fresh->target_count;
+        job->grid_width = fresh->grid_width;
+        job->grid_height = fresh->grid_height;
     }
     /* Untouched on purpose: name, after, after_pending, start_tick, finished,
      * cycles_completed, retained_* (all runtime/identity state). */
@@ -515,6 +600,8 @@ void lighting_process_tick(uint32_t tick)
                         memcpy(job->target_indices, dep_job->target_indices,
                                sizeof(job->target_indices));
                         job->target_count = dep_job->target_count;
+                        job->grid_width = dep_job->grid_width;
+                        job->grid_height = dep_job->grid_height;
                     }
                 }
             }
@@ -548,18 +635,35 @@ void lighting_process_tick(uint32_t tick)
                 all_finished = false;
             }
 
-            /* Build the current (previous-frame) logical color for each of
-             * this job's targets, in target order. Needed by patterns that
-             * fade from the prior frame (wave/cylon/phaser_strip), mirroring
-             * Lighting.get_logical_color() usage in patterns.py. */
-            for (int i = 0; i < job->target_count && i < MAX_LEDS; i++) {
-                int idx = job->target_indices[i];
+            /* A row pattern on anything but a single row at 0 degrees runs on
+             * a row view (see build_row_view()); otherwise patterns get the
+             * job's own grid directly. */
+            const int *targets = job->target_indices;
+            int target_count = job->target_count;
+            bool row_view = !pattern_is_2d(job->pattern_name) &&
+                            (job->grid_height > 1 || job->orientation != 0.0f);
+            if (row_view) {
+                target_count = build_row_view(job);
+                targets = row_view_targets;
+            }
+
+            /* Build the current (previous-frame) logical color for each
+             * target, in target order. Needed by patterns that fade from the
+             * prior frame (wave/cylon/phaser_strip). */
+            for (int i = 0; i < target_count; i++) {
+                int idx = targets[i];
                 tick_pattern_current_buf[i] = (idx >= 0 && idx < MAX_LEDS) ? logical_colors[idx] : (rgb_t){0, 0, 0};
             }
 
             /* Execute pattern */
             pattern_fn_t pattern_fn = pattern_get(job->pattern_name);
-            int output_count = pattern_fn(job, local_tick, tick_pattern_current_buf, tick_output_buf, MAX_LEDS);
+            int output_count = pattern_fn(job, targets, target_count, local_tick,
+                                          tick_pattern_current_buf, tick_output_buf, MAX_LEDS);
+            led_output_t *out = tick_output_buf;
+            if (row_view) {
+                output_count = expand_row_view(job, tick_output_buf, output_count, tick_expanded_buf);
+                out = tick_expanded_buf;
+            }
 
             /* Apply filters. Filters key their timing off the effect's own
              * local_tick (ticks since this job/effect started), matching
@@ -570,7 +674,7 @@ void lighting_process_tick(uint32_t tick)
 
                 /* Build current colors array for the target LEDs */
                 for (int o = 0; o < output_count; o++) {
-                    int idx = tick_output_buf[o].led_index;
+                    int idx = out[o].led_index;
                     if (idx >= 0 && idx < MAX_LEDS) {
                         tick_filter_buf[o] = logical_colors[idx];
                     } else {
@@ -578,15 +682,15 @@ void lighting_process_tick(uint32_t tick)
                     }
                 }
 
-                filter_fn(job->filters[f].params, tick_output_buf, tick_filter_buf,
+                filter_fn(job->filters[f].params, out, tick_filter_buf,
                           output_count, &job->filters[f].state, local_tick);
             }
 
             /* Update logical colors */
             for (int o = 0; o < output_count; o++) {
-                int idx = tick_output_buf[o].led_index;
+                int idx = out[o].led_index;
                 if (idx >= 0 && idx < MAX_LEDS) {
-                    logical_colors[idx] = tick_output_buf[o].color;
+                    logical_colors[idx] = out[o].color;
                 }
             }
         }

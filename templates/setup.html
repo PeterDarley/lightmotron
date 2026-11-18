@@ -313,12 +313,41 @@
     </div>
 </div>
 
+<style>
+.setup-item-btn { cursor: pointer; border: 0; }
+.setup-item-btn:hover, .setup-item-btn:focus-visible { filter: brightness(1.15); outline: 2px solid currentColor; outline-offset: 1px; }
+</style>
 <script>
 var spinnerHtml = '<div class="text-center py-4"><div class="spinner-border text-primary" role="status"><span class="visually-hidden">Loading...</span></div></div>';
 function openSetupModal(title) {
     document.getElementById('setup-modal-label').textContent = title;
     document.getElementById('modal-body').innerHTML = spinnerHtml;
     document.querySelector('#setup-modal .modal-content').dataset.section = title.toLowerCase().replace(/\s+/g, '-');
+}
+
+// Summary-card item buttons: open the section's modal straight to one item.
+// data-url (+ optional data-method, default GET), data-title, and optionally
+// data-param/data-item (sent as a URL-encoded value), data-action, and
+// data-focus (a selector inside the loaded page to scroll to, for pages
+// like System Settings that have sections rather than per-item editors).
+function openSetupItem(btn, event) {
+    // The summary container around these buttons has its own click-triggered
+    // hx-get (a refresh); don't let this click reach it.
+    event.stopPropagation();
+    var d = btn.dataset;
+    openSetupModal(d.title);
+    var values = {};
+    if (d.param) values[d.param] = d.item;
+    if (d.action) values.action = d.action;
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('setup-modal')).show();
+    htmx.ajax(d.method || 'GET', d.url, {target: '#modal-body', swap: 'innerHTML', values: values})
+        .then(function () {
+            if (!d.focus) return;
+            var el = document.querySelector('#modal-body ' + d.focus);
+            if (!el) return;
+            el.scrollIntoView({block: 'center'});
+            if (el.matches('input, select, textarea')) el.focus({preventScroll: true});
+        });
 }
 
 // Refresh a single summary card as soon as a change is saved. The server adds

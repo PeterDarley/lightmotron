@@ -1,7 +1,9 @@
 {% if named_ranges %}
 <div class="d-flex flex-wrap gap-1 mb-0">
     {% for r in named_ranges %}
-    <span class="badge contrast-text-range" data-name="{{ r.name }}">{{ r.name }} <span class="text-muted fw-normal">{{ r.summary }}</span></span>
+    <button type="button" class="badge contrast-text-range setup-item-btn" data-name="{{ r.name }}"
+            data-url="/named_range" data-param="name" data-item="{{ r.name }}" data-title="Named Ranges"
+            onclick="openSetupItem(this, event)">{{ r.name }} <span class="fw-normal" style="opacity: 0.75;">{{ r.summary }}</span></button>
     {% endfor %}
 </div>
 <script>
@@ -18,18 +20,18 @@
     document.querySelectorAll('.contrast-text-range').forEach(element => {
         const name = element.dataset.name;
         const hash = hashCode(name);
-        
+
         // Generate RGB from hash
         const r = (hash & 0xFF0000) >> 16;
         const g = (hash & 0x00FF00) >> 8;
         const b = (hash & 0x0000FF);
-        
+
         // Set background color
         element.style.backgroundColor = `rgb(${r}, ${g}, ${b})`;
-        
+
         // Calculate relative luminance using WCAG formula
         const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-        
+
         // Use white text for dark backgrounds, black for light backgrounds
         element.style.color = luminance > 0.5 ? '#000' : '#fff';
     });

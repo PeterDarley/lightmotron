@@ -46,10 +46,11 @@ typedef struct {
     const char *optional[METADATA_MAX_PARAMS];
     int optional_count;
     int color_count;
-    /* 2 for a pattern that renders over the 2D LED grid (its target must be
-     * a 2D named range or the whole grid); omitted/0/1 means an ordinary 1D
-     * pattern. Existing table rows don't set this, so they default to 0
-     * via designated-initializer zero-fill -- see pattern_is_2d(). */
+    /* 2 for a pattern that renders over the target's whole grid itself;
+     * omitted/0/1 means a row pattern, computed along one axis and copied
+     * across the grid by lighting.c's row view (see job->orientation). Any
+     * pattern can use any target. Table rows that don't set this default to
+     * 0 via designated-initializer zero-fill -- see pattern_is_2d(). */
     int dimensions;
 } pattern_metadata_t;
 

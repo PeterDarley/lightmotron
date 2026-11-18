@@ -13,7 +13,10 @@
         each row is a contiguous run of this range's own LEDs, taken in order.
         The gap above a row is virtual space only, it doesn't use up any real
         LEDs, it just leaves empty rows in the grid. Rows narrower than the
-        widest row are left-aligned starting at column 0.
+        widest row are left-aligned starting at column 0. Without a 2D layout,
+        effects treat the range as a single row. Strip effects (wave, rainbow,
+        ...) run along each row, so every row matches, unless the effect's
+        Orientation turns them.
     </p>
 
     <form hx-post="/named_range/topology"

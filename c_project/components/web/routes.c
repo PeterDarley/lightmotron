@@ -111,7 +111,7 @@ void routes_register_all(void)
     webserver_add_route(HTTP_METHOD_GET, "/named_range/close", view_named_range_close);
     webserver_add_route(HTTP_METHOD_POST, "/named_range/reorder", view_named_range_reorder_refresh);
 
-    /* Per-range 2D topology: turn a range's own members into rows for a 2D effect. */
+    /* Per-range 2D topology: arrange a range's own members into rows. */
     webserver_add_route(HTTP_METHOD_GET, "/named_range/topology", view_named_range_topology);
     webserver_add_route(HTTP_METHOD_POST, "/named_range/topology", view_named_range_topology_refresh);
     webserver_add_route(HTTP_METHOD_POST, "/named_range/topology/disable", view_named_range_topology_disable_refresh);

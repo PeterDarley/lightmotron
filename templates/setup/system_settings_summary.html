@@ -1,7 +1,13 @@
 <ul class="list-unstyled small mb-0">
-    <li><span class="text-muted">WiFi networks:</span> {% if ss_wifi_networks %}{% for network in ss_wifi_networks %}<strong>{{ network.ssid }}</strong> {% endfor %}{% else %}<em class="text-warning">not set</em>{% endif %}</li>
-    <li><span class="text-muted">Hostname:</span> {% if ss_hostname %}<strong>{{ ss_hostname }}.local</strong>{% else %}<em class="text-muted">lightmotron.local</em>{% endif %}</li>
+    <li><span class="text-muted">WiFi networks:</span> {% if ss_wifi_networks %}{% for network in ss_wifi_networks %}<button type="button" class="badge bg-secondary setup-item-btn me-1"
+            data-url="/system_settings" data-title="System Settings" data-focus="#wifi-table"
+            onclick="openSetupItem(this, event)">{{ network.ssid }}</button>{% endfor %}{% else %}<em class="text-warning">not set</em>{% endif %}</li>
+    <li class="mt-1"><span class="text-muted">Hostname:</span> <button type="button" class="badge bg-secondary setup-item-btn"
+            data-url="/system_settings" data-title="System Settings" data-focus='[name="hostname"]'
+            onclick="openSetupItem(this, event)">{% if ss_hostname %}{{ ss_hostname }}{% else %}lightmotron{% endif %}.local</button></li>
     {% for strip in ss_strips %}
-    <li><span class="text-muted">Strip {{ strip.pin }}:</span> {{ strip.num }} LEDs &middot; {{ strip.color_order }}</li>
+    <li class="mt-1"><span class="text-muted">Strip:</span> <button type="button" class="badge bg-secondary setup-item-btn"
+            data-url="/system_settings" data-title="System Settings" data-focus="#strips-table"
+            onclick="openSetupItem(this, event)">Pin {{ strip.pin }} &middot; {{ strip.num }} LEDs &middot; {{ strip.color_order }}</button></li>
     {% endfor %}
 </ul>
