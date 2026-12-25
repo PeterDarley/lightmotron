@@ -94,6 +94,13 @@ if (-not $fullFlash) {
             Write-Output "Detected a change under www/ or templates/ ($($newestWebFile.FullName), $($newestWebFile.LastWriteTimeUtc.ToString('u'))) since the last full flash ($($lastFullFlash.ToString('u'))) -- including webassets (-Full behavior)."
             $fullFlash = $true
         }
+
+        # A partition table change only reaches the device with a full flash.
+        $partitionsFile = Join-Path $cProjectDir 'partitions.csv'
+        if ((Test-Path $partitionsFile) -and (Get-Item $partitionsFile).LastWriteTimeUtc -gt $lastFullFlash) {
+            Write-Output "partitions.csv changed since the last full flash -- doing a full flash."
+            $fullFlash = $true
+        }
     }
 }
 
@@ -136,6 +143,22 @@ try {
     # Both build first (incrementally, unless -Force triggered a fullclean
     # above). `flash` writes bootloader + partition table + app + webassets;
     # `app-flash` writes only the app binary -- neither touches "data".
+    # app-flash always writes the app to ota_0. If an over-the-air update
+    # has since switched the device to boot ota_1, otadata still points
+    # there and the freshly flashed app would never run -- so reset otadata
+    # first, which makes the bootloader fall back to ota_0. (A full `flash`
+    # rewrites otadata itself.) erase-otadata uses the local partitions.csv,
+    # not the device's table; that's safe here because a partitions.csv newer
+    # than the last full flash forces a full flash above, so an app-flash
+    # only runs on a device that already has this table.
+    if (-not $fullFlash) {
+        Write-Output "Resetting otadata so the device boots the flashed app (ota_0)..."
+        idf.py -p $port erase-otadata
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Couldn't reset otadata. If an OTA update switched this device to ota_1, it will keep running that app; use -Full."
+        }
+    }
+
     $flashAction = if ($fullFlash) { 'flash' } else { 'app-flash' }
     $flashArgs = @('-p', $port, $flashAction)
     if ($doMonitor) { $flashArgs += 'monitor' }

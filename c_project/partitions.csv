@@ -1,6 +1,13 @@
 # Name,     Type, SubType, Offset,  Size, Flags
 # Note: partition table for ESP32-S3 with 16MB flash
-nvs,        data, nvs,     0x9000,  0x6000,
+# otadata records which app slot (ota_0/ota_1) to boot; OTA can't switch
+# slots without it. Added 2026-12-25 by taking 8 KB from nvs (nothing in
+# the app uses NVS directly, and boot.c erases it if it can't be read), so
+# every partition from phy_init on keeps its offset. Same layout as
+# ESP-IDF's standard two-OTA table. Changing this table needs a USB
+# `flash_c.ps1 -Full`; it can't be changed over the air.
+nvs,        data, nvs,     0x9000,  0x4000,
+otadata,    data, ota,     0xd000,  0x2000,
 phy_init,   data, phy,     0xf000,  0x1000,
 ota_0,      app,  ota_0,   0x10000, 0x300000,
 ota_1,      app,  ota_1,   0x310000,0x300000,

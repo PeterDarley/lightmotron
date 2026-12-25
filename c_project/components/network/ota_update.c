@@ -590,6 +590,17 @@ esp_err_t ota_apply(const ota_update_info_t *info)
     /* Static to keep it off the caller's stack; only one update runs at a
      * time. */
     static ota_apply_task_args_t args;
+    /* Without an otadata partition the new app can be written but the
+     * device can't be told to boot it (esp_ota_set_boot_partition fails
+     * with "not found otadata" after the whole download). Partition tables
+     * before 2026-12-25 lacked it; the only fix is a USB flash with the
+     * current partitions.csv. Fail before downloading anything. */
+    if (info->firmware_update &&
+        !esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_OTA, NULL)) {
+        ESP_LOGE(TAG, "No otadata partition: this device's partition table predates OTA support");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
     static bool in_progress = false;
     if (in_progress) {
         return ESP_ERR_INVALID_STATE;

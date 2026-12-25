@@ -952,6 +952,9 @@ static const char *ota_failure_message(esp_err_t err)
         case ESP_ERR_NO_MEM:        return "Update failed: not enough memory to download it. Nothing was changed.";
         case ESP_ERR_INVALID_SIZE:  return "Update failed: the pages image doesn't fit this device. Nothing was changed.";
         case ESP_ERR_INVALID_STATE: return "An update is already being installed.";
+        case ESP_ERR_NOT_SUPPORTED: return "This device's flash layout predates over-the-air updates. "
+                                           "Flash it once over USB (flash_c.ps1 -Full); after that, "
+                                           "updates install from here. Nothing was changed.";
         default:                    return "Update failed (see the serial log). Nothing was changed.";
     }
 }
