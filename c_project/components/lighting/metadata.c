@@ -131,6 +131,15 @@ const pattern_metadata_t pattern_metadata_table[] = {
         .color_count = 2,
     },
     {
+        .name = "dissolve",
+        .description = "Random LEDs fade in one at a time until all are lit",
+        .required = {"target", "colors"},
+        .required_count = 2,
+        .optional = {"duration", "period"},
+        .optional_count = 2,
+        .color_count = 2,
+    },
+    {
         .name = "breathe",
         .description = "Breathing effect",
         .required = {"target", "colors"},

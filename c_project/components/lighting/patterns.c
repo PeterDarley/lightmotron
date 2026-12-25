@@ -20,9 +20,9 @@ static const char *TAG = "patterns";
 static const char *pattern_names[] = {
     "solid", "blink", "pulse", "fade_in", "breathe", "wave", "cylon", "phaser_strip",
     "rainbow", "color_wipe", "fire", "gradient", "warp_pulse", "theater_chase", "heartbeat",
-    "bouncing_ball", "lava"
+    "bouncing_ball", "lava", "dissolve"
 };
-static const int pattern_count = 17;
+static const int pattern_count = 18;
 
 /* Max number of simultaneous wave "heads" pattern_wave will render (mirrors
  * the effect's "number" param). Extra heads beyond this are silently
@@ -136,6 +136,80 @@ int pattern_fade_in(active_job_t *job, const int *targets, int target_count, uin
     }
 
     return count;
+}
+
+/* Order in which pattern_dissolve's LEDs start fading: dissolve_order[k] is
+ * the target position of the k-th LED to start. Rebuilt from the job's seed
+ * every tick (an O(n) shuffle), so the job itself needn't carry a MAX_LEDS
+ * array. Static for the same reason as phaser_left_buf above. */
+static int dissolve_order[MAX_LEDS];
+
+/* Small xorshift PRNG so the shuffle is reproducible from a seed (rand()
+ * would give a different order every tick). */
+static uint32_t dissolve_next(uint32_t *state)
+{
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+/* Random LEDs fade from colors[0] to colors[1] one at a time until all of
+ * them have. LED starts are spread evenly over the duration in a random
+ * order, each LED fades over `period` ticks, and the last one finishes at
+ * `duration`; after that everything holds at colors[1], like fade_in. */
+int pattern_dissolve(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
+                     led_output_t *output, int max_output)
+{
+    (void)current_colors;
+
+    int num_leds = target_count;
+    if (num_leds > max_output) num_leds = max_output;
+    if (num_leds > MAX_LEDS) num_leds = MAX_LEDS;
+    if (num_leds <= 0) return 0;
+
+    int duration = job->duration > 0 ? job->duration : 40;
+    /* Each LED's own fade time; defaults to a quarter of the duration and
+     * can't exceed it (at the maximum every LED fades together). */
+    int fade_ticks = job->period > 0 ? job->period : duration / 4;
+    if (fade_ticks < 1) fade_ticks = 1;
+    if (fade_ticks > duration) fade_ticks = duration;
+
+    rgb_t color_a = job->color_count > 0 ? job->colors[0] : (rgb_t){0, 0, 0};
+    rgb_t color_b = job->color_count > 1 ? job->colors[1] : (rgb_t){255, 255, 255};
+
+    if (!job->dissolve_seed_set || local_tick < job->dissolve_last_tick) {
+        job->dissolve_seed = ((uint32_t)rand() << 16) ^ (uint32_t)rand() ^ 0x9E3779B9u;
+        if (job->dissolve_seed == 0) job->dissolve_seed = 1; /* xorshift needs nonzero */
+        job->dissolve_seed_set = true;
+    }
+    job->dissolve_last_tick = local_tick;
+
+    /* Fisher-Yates shuffle of 0..num_leds-1 from the seed. */
+    uint32_t state = job->dissolve_seed;
+    for (int i = 0; i < num_leds; i++) dissolve_order[i] = i;
+    for (int i = num_leds - 1; i > 0; i--) {
+        int j = (int)(dissolve_next(&state) % (uint32_t)(i + 1));
+        int tmp = dissolve_order[i];
+        dissolve_order[i] = dissolve_order[j];
+        dissolve_order[j] = tmp;
+    }
+
+    /* Start ticks are spread over [0, duration - fade_ticks]. */
+    float start_span = (float)(duration - fade_ticks);
+    float step = num_leds > 1 ? start_span / (float)(num_leds - 1) : 0.0f;
+
+    for (int k = 0; k < num_leds; k++) {
+        int pos = dissolve_order[k];
+        float factor = ((float)local_tick - step * (float)k) / (float)fade_ticks;
+        if (factor < 0.0f) factor = 0.0f;
+        if (factor > 1.0f) factor = 1.0f;
+        output[pos].led_index = targets[pos];
+        output[pos].color = color_interpolate(color_a, color_b, factor);
+    }
+    return num_leds;
 }
 
 int pattern_breathe(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors,
@@ -999,6 +1073,7 @@ static const pattern_entry_t pattern_table[] = {
     {"heartbeat",     pattern_heartbeat},
     {"bouncing_ball", pattern_bouncing_ball},
     {"lava",          pattern_lava},
+    {"dissolve",      pattern_dissolve},
     {NULL, NULL},
 };
 

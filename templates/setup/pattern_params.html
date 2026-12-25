@@ -115,7 +115,11 @@
                     <span class="small text-muted">ticks</span>
                     <input type="hidden" name="param_duration" id="param_duration" value="{{ param_val_duration }}">
                 </div>
+                {% if pattern == "dissolve" %}
+                <small class="text-muted">Time until every LED has faded in. 40 ticks = 1 second, 2400 ticks = 1 minute.</small>
+                {% else %}
                 <small class="text-muted">Cycle duration. 40 ticks = 1 second, 2400 ticks = 1 minute.</small>
+                {% endif %}
             </div>
             {% endif %}
             {% if param == "frequency" %}
@@ -204,7 +208,11 @@
                     <span class="small text-muted">ticks</span>
                     <input type="hidden" name="param_period" id="param_period" value="{{ param_val_period }}">
                 </div>
+                {% if pattern == "dissolve" %}
+                <small class="text-muted">How long each LED takes to fade in. Defaults to a quarter of the duration; can't be longer than the duration. 40 ticks = 1 second.</small>
+                {% else %}
                 <small class="text-muted">Full cycle period (on-time + off-time). 40 ticks = 1 second.</small>
+                {% endif %}
             </div>
             {% endif %}
             {% if param == "width" %}
@@ -541,7 +549,14 @@ if (document.getElementById('param_duration')) {
 }
 
 if (document.getElementById('param_period')) {
-    updateTickControl('period', parseInt(document.getElementById('param_period').value) || 40);
+    var periodDefault = 40;
+    {% if pattern == "dissolve" %}
+    // dissolve: each LED's fade time; a quarter of the duration by default
+    // (the firmware's default too). 40 would make every LED fade together.
+    var dissolveDuration = parseInt((document.getElementById('param_duration') || {}).value) || 40;
+    periodDefault = Math.max(1, Math.floor(dissolveDuration / 4));
+    {% endif %}
+    updateTickControl('period', parseInt(document.getElementById('param_period').value) || periodDefault);
 }
 
 if (document.getElementById('param_frequency')) {

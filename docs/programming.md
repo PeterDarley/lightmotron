@@ -138,6 +138,16 @@ Linearly interpolates from `colors[0]` to `colors[1]` over a set duration, then 
 | `colors[0]` | Start color |
 | `colors[1]` | End color |
 
+#### `dissolve`
+Random LEDs in the target fade from `colors[0]` to `colors[1]` one at a time until all of them have, then holds. The LEDs start at evenly spaced times in a random order (a new order each time the effect starts), each fades over `period` ticks, and the last one finishes at `duration`.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `duration` | 40 | Ticks until every LED has faded in |
+| `period` | `duration / 4` | Ticks each LED takes to fade in; capped at `duration` (at that value every LED fades together, like `fade_in`) |
+| `colors[0]` | black | Start color |
+| `colors[1]` | white | End color |
+
 #### `breathe`
 Uses a sine wave to smoothly oscillate between two colors, creating a breathing effect.
 

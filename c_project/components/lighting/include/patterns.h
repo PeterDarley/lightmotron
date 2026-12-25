@@ -40,6 +40,7 @@ int pattern_solid(active_job_t *job, const int *targets, int target_count, uint3
 int pattern_blink(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors, led_output_t *output, int max_output);
 int pattern_pulse(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors, led_output_t *output, int max_output);
 int pattern_fade_in(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors, led_output_t *output, int max_output);
+int pattern_dissolve(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors, led_output_t *output, int max_output);
 int pattern_breathe(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors, led_output_t *output, int max_output);
 int pattern_wave(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors, led_output_t *output, int max_output);
 int pattern_cylon(active_job_t *job, const int *targets, int target_count, uint32_t local_tick, const rgb_t *current_colors, led_output_t *output, int max_output);

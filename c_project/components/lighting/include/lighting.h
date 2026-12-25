@@ -128,6 +128,13 @@ typedef struct {
      * random meeting point uses this. */
     int retained_meet_index;
     bool retained_meet_set;
+    /* pattern_dissolve's random LED order: the seed it is regenerated from
+     * on every tick (so no per-LED order array is stored on the job), set
+     * on the first tick and again whenever local_tick goes backwards (the
+     * job restarted). */
+    uint32_t dissolve_seed;
+    uint32_t dissolve_last_tick;
+    bool dissolve_seed_set;
     /* bouncing_ball's own persisted state: position (grid cells) and
      * direction (degrees). The random per-bounce jitter is cumulative, so
      * the trajectory can't be recomputed from the tick count and has to be
