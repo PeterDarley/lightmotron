@@ -1,6 +1,7 @@
 #include "views.h"
 #include "webserver.h"
 #include "persistent_dict.h"
+#include "asset_cache.h"
 #include "lighting.h"
 #include "cJSON.h"
 
@@ -64,23 +65,16 @@ cJSON *build_global_context(void)
             if (stem_len > 4 && strcmp(stem + stem_len - 4, ".css") == 0) {
                 stem[stem_len - 4] = '\0';
             }
-            /* The stat() below reads flash, and every page render would
-             * otherwise repeat it. Flash reads are slow and block the LED
-             * interrupt on the other core (see the interrupt-watchdog notes),
-             * so the answer is cached per theme name and only looked up again
-             * when the theme changes. */
-            static char favicon_theme[128] = "";
-            static char favicon_cached[128] = "/favicon.svg";
-            if (strcmp(favicon_theme, current_theme->valuestring) != 0) {
-                char icon_fs[160], icon_href[128];
-                snprintf(icon_fs, sizeof(icon_fs), "/spiffs/www/themes/%s.svg", stem);
-                snprintf(icon_href, sizeof(icon_href), "/themes/%s.svg", stem);
-                struct stat st;
-                snprintf(favicon_cached, sizeof(favicon_cached), "%s",
-                         stat(icon_fs, &st) == 0 ? icon_href : "/favicon.svg");
-                snprintf(favicon_theme, sizeof(favicon_theme), "%s", current_theme->valuestring);
+            /* Looked up in the in-RAM asset cache (uploaded themes first,
+             * then built-in), never on flash: flash reads are slow and block
+             * the LED interrupt on the other core (see the interrupt-watchdog
+             * notes in asset_cache.h). */
+            char icon_user[192], icon_builtin[192];
+            snprintf(icon_user, sizeof(icon_user), "%s/%s.svg", ASSET_USER_THEMES_DIR, stem);
+            snprintf(icon_builtin, sizeof(icon_builtin), "%s/%s.svg", ASSET_BUILTIN_THEMES_DIR, stem);
+            if (asset_cache_get(icon_user, NULL) || asset_cache_get(icon_builtin, NULL)) {
+                snprintf(favicon_href, sizeof(favicon_href), "/themes/%s.svg", stem);
             }
-            snprintf(favicon_href, sizeof(favicon_href), "%s", favicon_cached);
         } else {
             cJSON_AddStringToObject(ctx, "theme", "");
             cJSON_AddStringToObject(ctx, "theme_css", "");

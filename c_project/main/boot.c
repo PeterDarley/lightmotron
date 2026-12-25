@@ -6,6 +6,8 @@
 #include "captive_portal.h"
 #include "webserver.h"
 #include "asset_cache.h"
+#include "theme_migration.h"
+#include "ota_update.h"
 #include "routes.h"
 #include "leds.h"
 #include "animation.h"
@@ -300,6 +302,20 @@ static void on_settings_saved(const char *filepath)
     }
 }
 
+/* "Use without WiFi" on the setup page: the portal has released port 80,
+ * so serve the normal web UI on the access point. Unknown paths (phone
+ * connectivity probes) redirect to the home page rather than 404. */
+static void start_web_ui_without_wifi(void)
+{
+    webserver_set_fallback_redirect(CAPTIVE_PORTAL_AP_URL);
+    esp_err_t ret = webserver_start(DEFAULT_HTTP_PORT);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to start web server without WiFi: %s", esp_err_to_name(ret));
+    } else {
+        ESP_LOGI(TAG, "Web UI running without WiFi at " CAPTIVE_PORTAL_AP_URL);
+    }
+}
+
 /*
  * Everything that depends on having a network connection: trying every
  * saved WiFi network, then either standing up mDNS/the web server (on
@@ -505,6 +521,7 @@ esp_err_t boot_init(void)
      * builds the route table; wifi_and_web_task() starts the server once a
      * network decision is made, but the table only needs to exist once). */
     routes_register_all();
+    captive_portal_set_offline_handler(start_web_ui_without_wifi);
 
     persistent_dict_t *sys_settings = persistent_dict_open(STORAGE_SYSTEM_SETTINGS_FILE);
 
@@ -556,8 +573,19 @@ esp_err_t boot_init(void)
      * before animation_start(): the scan is dozens of flash reads, each of
      * which briefly disables interrupts/cache on BOTH cores, and overlapping
      * it with the running animation task tripped the interrupt watchdog. It
-     * doesn't depend on WiFi, so it doesn't belong in wifi_and_web_task(). */
+     * doesn't depend on WiFi, so it doesn't belong in wifi_and_web_task().
+     *
+     * First move any themes uploaded under the old location on the
+     * webassets partition to /data/themes (see theme_migration.h), so the
+     * cache picks them up from their new home. */
+    theme_migration_run();
     asset_cache_init();
+    {
+        /* Version stamped into the pages image at build time; OTA compares
+         * it with each release to decide whether the pages need updating. */
+        size_t version_len = 0;
+        ota_set_pages_version(asset_cache_get(STORAGE_MOUNT_POINT "/webassets_version.txt", &version_len));
+    }
     ESP_LOGI(TAG, "Free internal RAM after asset cache: %u bytes (largest block %u)",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));

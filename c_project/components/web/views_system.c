@@ -5,6 +5,8 @@
 #include "lighting.h"
 #include "ota_update.h"
 #include "wifi_manager.h"
+#include "captive_portal.h"
+#include "esp_log.h"
 #include "ip_announcement.h"
 #include "json_helpers.h"
 #include "animation.h"
@@ -29,8 +31,10 @@
 #include <esp_littlefs.h>
 #include <sdkconfig.h>
 
-#define THEMES_DIR "/spiffs/www/themes"
-#define THEMES_FONTS_DIR "/spiffs/www/themes/fonts"
+/* Built-in themes ship in the pages image (www/themes); uploads go to the
+ * data partition so pages updates and reflashing can't erase them (see
+ * ASSET_USER_THEMES_DIR in asset_cache.h). */
+#define THEMES_DIR ASSET_BUILTIN_THEMES_DIR
 
 static int cmp_str(const void *a, const void *b)
 {
@@ -87,29 +91,37 @@ static cJSON *list_theme_files(void)
 {
     cJSON *result = cJSON_CreateArray();
 
-    static const char prefix[] = THEMES_DIR "/";
-    const size_t prefix_len = sizeof(prefix) - 1;
+    /* Built-in and uploaded themes, listed once each (an upload with a
+     * built-in's name overrides it). */
+    static const char *const prefixes[] = { THEMES_DIR "/", ASSET_USER_THEMES_DIR "/" };
 
     char **names = NULL;
     int count = 0, cap = 0;
     int total = asset_cache_count();
-    for (int i = 0; i < total; i++) {
-        const char *path = asset_cache_path_at(i);
-        if (!path || strncmp(path, prefix, prefix_len) != 0) continue;
+    for (size_t p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); p++) {
+        const size_t prefix_len = strlen(prefixes[p]);
+        for (int i = 0; i < total; i++) {
+            const char *path = asset_cache_path_at(i);
+            if (!path || strncmp(path, prefixes[p], prefix_len) != 0) continue;
 
-        const char *filename = path + prefix_len;
-        /* Skip anything in a further subdirectory (e.g. .../fonts/x.woff2)
-         * -- matches the original opendir()'s single-level listing. */
-        if (strchr(filename, '/') != NULL) continue;
+            const char *filename = path + prefix_len;
+            /* Skip anything in a further subdirectory (e.g. .../fonts/x.woff2)
+             * -- matches the original opendir()'s single-level listing. */
+            if (strchr(filename, '/') != NULL) continue;
 
-        size_t len = strlen(filename);
-        if (len < 4 || strcmp(filename + len - 4, ".css") != 0) continue;
+            size_t len = strlen(filename);
+            if (len < 4 || strcmp(filename + len - 4, ".css") != 0) continue;
 
-        if (count >= cap) {
-            cap = cap ? cap * 2 : 8;
-            names = realloc(names, cap * sizeof(char *));
+            bool seen = false;
+            for (int n = 0; n < count && !seen; n++) seen = (strcmp(names[n], filename) == 0);
+            if (seen) continue;
+
+            if (count >= cap) {
+                cap = cap ? cap * 2 : 8;
+                names = realloc(names, cap * sizeof(char *));
+            }
+            names[count++] = strdup(filename);
         }
-        names[count++] = strdup(filename);
     }
 
     qsort(names, count, sizeof(char *), cmp_str);
@@ -194,11 +206,18 @@ http_response_t *view_theme_delete(http_request_t *req)
         return response_create(400, "text/plain", "Cannot delete the active theme.");
     }
 
+    /* Delete the uploaded copy if there is one, otherwise the built-in.
+     * Deleting an upload that overrode a built-in brings the built-in back;
+     * a deleted built-in comes back with the next pages update or reflash. */
     char path[256];
-    snprintf(path, sizeof(path), "%s/%s", THEMES_DIR, name);
+    snprintf(path, sizeof(path), "%s/%s", ASSET_USER_THEMES_DIR, name);
+    if (!asset_cache_get(path, NULL)) {
+        snprintf(path, sizeof(path), "%s/%s", THEMES_DIR, name);
+    }
     if (remove(path) != 0) {
         return response_create(404, "text/plain", "Theme file not found.");
     }
+    asset_cache_remove(path);
 
     return theme_response(NULL, NULL);
 }
@@ -241,17 +260,32 @@ http_response_t *view_theme_upload(http_request_t *req)
         size_t elen = strlen(font_ext[i]);
         if (flen >= elen && strcmp(lower + flen - elen, font_ext[i]) == 0) { is_font = true; break; }
     }
-    const char *target_dir = is_font ? THEMES_FONTS_DIR : THEMES_DIR;
+    const char *target_dir = is_font ? ASSET_USER_THEMES_FONTS_DIR : ASSET_USER_THEMES_DIR;
 
     struct stat st;
+    if (stat(ASSET_USER_THEMES_DIR, &st) != 0) mkdir(ASSET_USER_THEMES_DIR, 0755);
     if (stat(target_dir, &st) != 0) mkdir(target_dir, 0755);
 
-    char path[256];
+    /* Write to a temporary name and rename it into place, so a failed or
+     * interrupted write can't leave a truncated theme behind. */
+    char path[256], tmp_path[264];
     snprintf(path, sizeof(path), "%s/%s", target_dir, filename);
-    FILE *f = fopen(path, "wb");
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    FILE *f = fopen(tmp_path, "wb");
     if (!f) return theme_response(NULL, "Write error.");
-    fwrite(uploaded->data, 1, uploaded->data_len, f);
-    fclose(f);
+    size_t written = fwrite(uploaded->data, 1, uploaded->data_len, f);
+    bool write_ok = (fclose(f) == 0) && written == uploaded->data_len;
+    if (write_ok) {
+        remove(path);
+        write_ok = (rename(tmp_path, path) == 0);
+    }
+    if (!write_ok) {
+        remove(tmp_path);
+        return theme_response(NULL, "Write error.");
+    }
+
+    /* Serve it straight away, without a reboot or a flash read. */
+    asset_cache_put(path, uploaded->data, uploaded->data_len);
 
     char message[192];
     snprintf(message, sizeof(message), "Uploaded %s", filename);
@@ -502,6 +536,9 @@ static void add_system_settings_context(cJSON *ctx)
         cJSON_AddItemToObject(ctx, "ss_wifi_networks", networks_out);
     }
     cJSON_AddStringToObject(ctx, "ss_hostname", hostname);
+    cJSON_AddBoolToObject(ctx, "ss_wifi_offline", captive_portal_is_offline());
+    cJSON_AddStringToObject(ctx, "ss_wifi_connected_ssid",
+                            wifi_manager_is_connected() ? wifi_manager_get_connected_ssid() : "");
     {
         cJSON *psu = store ? persistent_dict_get(store, "power_supply_amps") : NULL;
         cJSON_AddNumberToObject(ctx, "ss_power_supply_amps",
@@ -775,6 +812,47 @@ http_response_t *view_system_settings_ip_announced(http_request_t *req)
 }
 
 /* ---------------------------------------------------------------------
+ * WiFi setup (back to the network-selection page)
+ * ------------------------------------------------------------------- */
+
+static void enter_wifi_setup_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(1000));  /* let the response below reach the browser */
+    webserver_stop();                 /* frees port 80 for the setup page */
+    if (captive_portal_enter_setup() != ESP_OK) {
+        ESP_LOGE("views_system", "Could not start WiFi setup; restarting the web UI");
+        webserver_start(80);
+    }
+    vTaskDelete(NULL);
+}
+
+/* POST /system_settings/wifi_setup: stop the normal web UI and show the
+ * WiFi setup page. From "without WiFi" mode the browser is already on the
+ * access point and just reloads; from a WiFi network the device leaves it,
+ * so the reply tells the user to join the setup network. Lighting keeps
+ * running throughout. */
+http_response_t *view_system_wifi_setup(http_request_t *req)
+{
+    (void)req;
+    bool offline = captive_portal_is_offline();
+    if (xTaskCreate(enter_wifi_setup_task, "wifi_setup", 6144, NULL, 5, NULL) != pdPASS) {
+        return response_create(200, "text/html",
+            "<div class=\"alert alert-danger small py-2 mb-0\">Could not start WiFi setup.</div>");
+    }
+    if (offline) {
+        return response_create(200, "text/html",
+            "<div class=\"alert alert-info small py-2 mb-0\">Opening the WiFi setup page&hellip;</div>"
+            "<script>setTimeout(function(){location.href='" CAPTIVE_PORTAL_AP_URL "';},2500);</script>");
+    }
+    return response_create(200, "text/html",
+        "<div class=\"alert alert-info small py-2 mb-0\">"
+        "The device is leaving this network. Connect to the WiFi network "
+        "<strong>lightmotron-setup</strong>, then open <strong>" CAPTIVE_PORTAL_AP_URL "</strong> "
+        "if the setup page doesn't appear on its own.</div>");
+}
+
+/* ---------------------------------------------------------------------
  * Reboot
  * ------------------------------------------------------------------- */
 
@@ -810,9 +888,10 @@ http_response_t *view_system_reboot_confirm(http_request_t *req)
  * NOTE: lib/views.py's UpdatesView ports a MicroPython-specific per-file OTA
  * updater (OTAUpdater walks a GitHub repo tree and rewrites individual .py/
  * template files on the interpreter's filesystem). That model doesn't apply
- * to this compiled firmware, which instead flashes a whole firmware binary
- * to the inactive OTA partition (ota_update.h: ota_check_for_update() /
- * ota_apply_update()). Only the repository-settings portion (repo_owner/
+ * to this compiled firmware, which instead flashes whole images -- the app
+ * to the inactive OTA partition and the pages to the webassets partition
+ * (ota_update.h: ota_check_for_update() / ota_apply()). Only the
+ * repository-settings portion (repo_owner/
  * repo_name persistence) is portable and is ported below; check/apply keep
  * their existing binary-OTA semantics rather than attempting a literal
  * per-file port.
@@ -858,10 +937,23 @@ static cJSON *build_updates_context(const char *message, const char *error, ota_
     cJSON_AddStringToObject(ctx, "error", error ? error : "");
     if (info) {
         cJSON_AddBoolToObject(ctx, "update_available", info->update_available);
+        cJSON_AddBoolToObject(ctx, "firmware_update", info->firmware_update);
+        cJSON_AddBoolToObject(ctx, "pages_update", info->pages_update);
         cJSON_AddStringToObject(ctx, "current_version", info->current_version);
+        cJSON_AddStringToObject(ctx, "pages_version", info->pages_version);
         cJSON_AddStringToObject(ctx, "latest_version", info->latest_version);
     }
     return ctx;
+}
+
+static const char *ota_failure_message(esp_err_t err)
+{
+    switch (err) {
+        case ESP_ERR_NO_MEM:        return "Update failed: not enough memory to download it. Nothing was changed.";
+        case ESP_ERR_INVALID_SIZE:  return "Update failed: the pages image doesn't fit this device. Nothing was changed.";
+        case ESP_ERR_INVALID_STATE: return "An update is already being installed.";
+        default:                    return "Update failed (see the serial log). Nothing was changed.";
+    }
 }
 
 http_response_t *view_updates(http_request_t *req)
@@ -898,9 +990,9 @@ http_response_t *view_updates(http_request_t *req)
     if (strcmp(action, "install") == 0 || strcmp(action, "apply") == 0) {
         ota_check_for_update(&info);
         if (info.update_available) {
-            ota_apply_update(info.download_url); /* Reboots the device on success. */
+            esp_err_t err = ota_apply(&info); /* Reboots the device on success. */
             return webserver_render_response("setup/updates.html",
-                           build_updates_context(NULL, "Update apply failed.", &info));
+                           build_updates_context(NULL, ota_failure_message(err), &info));
         }
         return webserver_render_response("setup/updates.html",
                        build_updates_context("No update available to apply.", NULL, &info));
@@ -922,8 +1014,73 @@ http_response_t *view_updates_summary(http_request_t *req)
     cJSON_AddStringToObject(ctx, "repo_name", repo_name);
     cJSON_AddBoolToObject(ctx, "update_available", info.update_available);
     cJSON_AddStringToObject(ctx, "current_version", info.current_version);
+    cJSON_AddStringToObject(ctx, "pages_version", info.pages_version);
     cJSON_AddStringToObject(ctx, "latest_version", info.latest_version);
     return webserver_render_response("setup/updates_summary.html", ctx);
+}
+
+/* ---------------------------------------------------------------------
+ * Pages recovery
+ *
+ * If the pages partition is empty (a pages write was cut off, so it was
+ * reformatted at boot), no template exists to render anything -- including
+ * the Updates page. The home page then serves this built-in page instead,
+ * which re-downloads the pages for the running firmware.
+ * ------------------------------------------------------------------- */
+
+#define RECOVERY_PAGE_HEAD \
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\">" \
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">" \
+    "<title>Lightmotron Recovery</title><style>" \
+    "body{font-family:sans-serif;background:#111;color:#eee;display:flex;justify-content:center;padding:2rem;margin:0;}" \
+    ".card{background:#1e1e1e;border-radius:8px;padding:2rem;max-width:460px;width:100%;}" \
+    "h1{margin-top:0;font-size:1.4rem;}p{color:#aaa;}" \
+    "button{margin-top:1rem;width:100%;padding:.75rem;background:#0d6efd;color:#fff;border:none;border-radius:4px;font-size:1rem;cursor:pointer;}" \
+    "</style></head><body><div class=\"card\">"
+#define RECOVERY_PAGE_FOOT "</div></body></html>"
+
+bool views_pages_missing(void)
+{
+    size_t size = 0;
+    return asset_cache_get("/spiffs/templates/home.html", &size) == NULL;
+}
+
+http_response_t *view_pages_recovery_page(void)
+{
+    return response_create(200, "text/html",
+        RECOVERY_PAGE_HEAD
+        "<h1>The control pages are missing</h1>"
+        "<p>The lights and sounds still work, but the web pages that control them aren't on the device, "
+        "usually because an update was interrupted.</p>"
+        "<p>This downloads them again from the update server. The device must be on a WiFi network "
+        "with internet access; it takes a minute or two, then restarts.</p>"
+        "<form method=\"POST\" action=\"/updates/recover_pages\">"
+        "<button type=\"submit\">Download the pages again</button></form>"
+        "<p style=\"margin-top:1.5rem;font-size:.85rem;\">If that doesn't work, flash the firmware over USB.</p>"
+        RECOVERY_PAGE_FOOT);
+}
+
+http_response_t *view_pages_recover(http_request_t *req)
+{
+    (void)req;
+    ota_update_info_t info;
+    ota_check_for_pages_recovery(&info);
+    if (!info.pages_update) {
+        return response_create(200, "text/html",
+            RECOVERY_PAGE_HEAD
+            "<h1>Couldn't find the pages</h1>"
+            "<p>The update server couldn't be reached, or its release has no pages image. Check that the "
+            "device is on a network with internet access and try again, or flash it over USB.</p>"
+            "<form method=\"GET\" action=\"/\"><button type=\"submit\">Back</button></form>"
+            RECOVERY_PAGE_FOOT);
+    }
+    ota_apply(&info); /* Reboots on success. */
+    return response_create(200, "text/html",
+        RECOVERY_PAGE_HEAD
+        "<h1>Download failed</h1>"
+        "<p>Nothing was changed. See the serial log for details, or try again.</p>"
+        "<form method=\"GET\" action=\"/\"><button type=\"submit\">Back</button></form>"
+        RECOVERY_PAGE_FOOT);
 }
 
 /* ---------------------------------------------------------------------

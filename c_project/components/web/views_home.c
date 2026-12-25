@@ -180,6 +180,9 @@ http_response_t *view_brightness(http_request_t *req)
 http_response_t *view_home(http_request_t *req)
 {
     (void)req;
+    if (views_pages_missing()) {
+        return view_pages_recovery_page();
+    }
     cJSON *ctx = build_global_context();
     cJSON_AddStringToObject(ctx, "message", "Lighting");
     cJSON_AddStringToObject(ctx, "page_title", "Home");

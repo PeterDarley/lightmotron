@@ -1,8 +1,8 @@
 #!/usr/bin/env pwsh
-# Builds the c_project firmware and stages a versioned copy of the app
-# binary under c_project/releases/, ready to attach to a GitHub Release
-# for OTA (components/network/ota_update.c checks the repo's latest
-# release for a ".bin" asset).
+# Builds the c_project firmware and stages versioned copies of the app
+# binary and the pages image under c_project/releases/, ready to attach to
+# a GitHub Release for OTA (components/network/ota_update.c checks the
+# repo's latest release for a ".bin" app and a "-pages.img" pages image).
 #
 # This does NOT flash anything or touch GitHub -- it only builds and
 # copies a file. Creating the actual GitHub Release (and attaching the
@@ -75,12 +75,30 @@ try {
     $outFile = Join-Path $releasesDir "lightmotron-$version.bin"
     Copy-Item -Path $appBin -Destination $outFile -Force
 
-    Write-Output "Release binary ready: $outFile"
-    Write-Output "Firmware will report its version as: $($version -replace '^[vV]', '')"
+    # The pages (templates + www) image. OTA writes it over the "webassets"
+    # partition; the name must end in "-pages.img" (ota_update.c), and must
+    # NOT end in ".bin" -- older firmware installs the first ".bin" asset
+    # it finds as the app.
+    $pagesBin = Join-Path $cProjectDir 'build\webassets.bin'
+    if (-not (Test-Path $pagesBin)) {
+        Write-Error "Build succeeded but $pagesBin wasn't produced."
+        exit 1
+    }
+    $pagesFile = Join-Path $releasesDir "lightmotron-$version-pages.img"
+    Copy-Item -Path $pagesBin -Destination $pagesFile -Force
+
+    if ($version -match '-dirty$') {
+        Write-Warning "Built from uncommitted changes ($version). Commit and tag before publishing."
+    }
+
+    Write-Output "Release files ready:"
+    Write-Output "  $outFile"
+    Write-Output "  $pagesFile"
+    Write-Output "Firmware and pages will report their version as: $($version -replace '^[vV]', '')"
     Write-Output ""
-    Write-Output "To publish for OTA, attach this file to a GitHub Release tagged"
-    Write-Output "'$version' (or matching tag), e.g.:"
-    Write-Output "  gh release create $version `"$outFile`" --title `"$version`""
+    Write-Output "To publish for OTA, attach both files to a GitHub Release tagged"
+    Write-Output "'$version' (not a draft or pre-release), e.g.:"
+    Write-Output "  gh release create $version `"$outFile`" `"$pagesFile`" --title `"$version`""
 }
 finally {
     Pop-Location

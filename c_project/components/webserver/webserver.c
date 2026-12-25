@@ -14,6 +14,8 @@
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 
+#include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -65,8 +67,14 @@ static route_entry_t routes[MAX_ROUTES];
 static int route_count = 0;
 static SemaphoreHandle_t route_mutex = NULL;
 static int server_socket = -1;
-static bool server_running = false;
+static volatile bool server_running = false;
 static TaskHandle_t server_task_handle = NULL;
+
+/* Where a GET for an unknown path is redirected instead of getting a 404
+ * (NULL = plain 404). Set while the device is its own access point: phones'
+ * connectivity probes (/generate_204, /hotspot-detect.html, ...) then land
+ * on the home page instead of a 404. */
+static char fallback_redirect[64] = "";
 /* Counting semaphore of available client-handler slots (see MAX_CLIENT_TASKS).
  * A slot is taken before spawning a client task and released when that task
  * exits, capping concurrent connections and the internal RAM they consume. */
@@ -289,6 +297,15 @@ static void client_task(void *pvParameters)
             break; /* Connection closed or timeout */
         }
 
+        /* The server was stopped (port 80 handed to the WiFi setup portal)
+         * while this keep-alive connection sat open. Close without
+         * answering: the browser retries on a new connection, which reaches
+         * whatever now owns the port. */
+        if (!server_running) {
+            request_free(req);
+            break;
+        }
+
         http_response_t *resp = NULL;
 
         /* Determine keep-alive default from HTTP version, matching
@@ -328,6 +345,9 @@ static void client_task(void *pvParameters)
                      * connection closed. */
                     resp = response_create(200, "text/html",
                                             "<html><body><h1>OK</h1></body></html>");
+                } else if (fallback_redirect[0]) {
+                    resp = response_redirect(fallback_redirect);
+                    keep_alive = false;
                 } else {
                     resp = response_create(404, "text/html", "<h1>404 Not Found</h1>");
                     keep_alive = false;
@@ -387,20 +407,30 @@ static void client_task(void *pvParameters)
  */
 static void server_task(void *pvParameters)
 {
+    /* The task owns its listening socket and closes it on the way out, so
+     * webserver_stop() never closes a socket another task is blocked in. */
+    int listen_sock = (int)(intptr_t)pvParameters;
     ESP_LOGI(TAG, "Server accept loop started");
 
     while (server_running) {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
 
-        int client_sock = accept(server_socket,
+        int client_sock = accept(listen_sock,
                                   (struct sockaddr *)&client_addr, &client_len);
         if (client_sock < 0) {
-            if (server_running) {
+            /* EAGAIN is the 1 s accept timeout (set in webserver_start())
+             * that lets this loop notice server_running going false. */
+            if (server_running && errno != EAGAIN && errno != EWOULDBLOCK) {
                 ESP_LOGW(TAG, "Accept failed, retrying...");
                 vTaskDelay(pdMS_TO_TICKS(100));
             }
             continue;
+        }
+
+        if (!server_running) {
+            close(client_sock);
+            break;
         }
 
         ESP_LOGD(TAG, "Client connected from " IPSTR,
@@ -434,6 +464,9 @@ static void server_task(void *pvParameters)
         }
     }
 
+    close(listen_sock);
+    ESP_LOGI(TAG, "Server accept loop stopped");
+    server_task_handle = NULL;
     vTaskDelete(NULL);
 }
 
@@ -487,10 +520,22 @@ esp_err_t webserver_start(int port)
         return ESP_FAIL;
     }
 
+    /* accept() gives up after 1 s so the loop can see webserver_stop(). */
+    struct timeval accept_timeout = { .tv_sec = 1, .tv_usec = 0 };
+    setsockopt(server_socket, SOL_SOCKET, SO_RCVTIMEO, &accept_timeout, sizeof(accept_timeout));
+
     server_running = true;
 
     /* Start accept loop on core 1 */
-    xTaskCreatePinnedToCore(server_task, "http_server", 4096, NULL, 5, &server_task_handle, 1);
+    if (xTaskCreatePinnedToCore(server_task, "http_server", 4096,
+                                (void *)(intptr_t)server_socket, 5,
+                                &server_task_handle, 1) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to start server task");
+        server_running = false;
+        close(server_socket);
+        server_socket = -1;
+        return ESP_FAIL;
+    }
 
     ESP_LOGI(TAG, "Web server listening on port %d", port);
     return ESP_OK;
@@ -500,17 +545,23 @@ esp_err_t webserver_stop(void)
 {
     server_running = false;
 
-    if (server_socket >= 0) {
-        close(server_socket);
-        server_socket = -1;
+    /* Wait (up to ~3 s; accept times out every 1 s) for the accept loop to
+     * exit and close the listening socket, so port 80 is free for whoever
+     * binds it next. */
+    for (int i = 0; i < 30 && server_task_handle; i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
-
     if (server_task_handle) {
-        vTaskDelay(pdMS_TO_TICKS(500));
-        server_task_handle = NULL;
+        ESP_LOGW(TAG, "Server task did not stop in time");
     }
+    server_socket = -1;
 
     return ESP_OK;
+}
+
+void webserver_set_fallback_redirect(const char *url)
+{
+    snprintf(fallback_redirect, sizeof(fallback_redirect), "%s", url ? url : "");
 }
 
 /* Response helper implementations */

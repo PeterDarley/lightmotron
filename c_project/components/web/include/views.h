@@ -138,6 +138,12 @@ http_response_t *view_hostname(http_request_t *req);
 http_response_t *view_system_settings(http_request_t *req);
 http_response_t *view_system_settings_summary(http_request_t *req);
 http_response_t *view_system_settings_ip_announced(http_request_t *req);
+http_response_t *view_system_wifi_setup(http_request_t *req);
+http_response_t *view_pages_recover(http_request_t *req);
+/* True when the pages partition has no templates (see views_system.c). */
+bool views_pages_missing(void);
+/* Built-in page shown in place of the home page when the pages are missing. */
+http_response_t *view_pages_recovery_page(void);
 http_response_t *view_system_reboot(http_request_t *req);
 http_response_t *view_system_reboot_confirm(http_request_t *req);
 http_response_t *view_updates(http_request_t *req);

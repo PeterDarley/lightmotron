@@ -47,30 +47,36 @@
         </span>
     </form>
 
-    <!-- C (ESP-IDF) firmware OTA. The compiled build flashes a whole firmware
-         image from a GitHub Release and sets current_version / latest_version /
-         update_available. The Python build instead syncs individual files from
-         a git tree and sets has_checked / has_updates / updates (block below).
-         current_version is only ever set by the C build, so this section never
-         renders on the Python build. -->
+    <!-- C (ESP-IDF) firmware OTA. The compiled build installs whole images
+         from a GitHub Release -- the app and the pages (templates/www) -- and
+         sets current_version / pages_version / latest_version /
+         firmware_update / pages_update. The Python build instead syncs
+         individual files from a git tree and sets has_checked / has_updates /
+         updates (block below). current_version is only ever set by the C
+         build, so this section never renders on the Python build. -->
     {% if current_version %}
     <div class="small text-muted mb-2">
-        Current firmware: <code>{{ current_version }}</code>{% if latest_version %} &rarr; latest release: <code>{{ latest_version }}</code>{% endif %}
+        Firmware: <code>{{ current_version }}</code> &middot; Pages: <code>{{ pages_version }}</code>{% if latest_version %} &rarr; latest release: <code>{{ latest_version }}</code>{% endif %}
     </div>
     {% if update_available %}
+    <div class="small mb-2">
+        Will install:
+        {% if firmware_update %}<span class="badge text-bg-secondary">firmware</span>{% endif %}
+        {% if pages_update %}<span class="badge text-bg-secondary">pages</span>{% endif %}
+    </div>
     <form hx-post="/updates"
           hx-target="#updates-form"
           hx-swap="outerHTML"
-          hx-confirm="Download and install the latest firmware, then reboot? The device will be briefly offline and this page will disconnect for ~30s.">
+          hx-confirm="Download and install the update, then reboot? Lights keep running while it downloads; the device restarts at the end and this page will be unreachable for about a minute.">
         <input type="hidden" name="action" value="apply">
-        <button type="submit" class="btn btn-danger btn-sm">Install Firmware Update</button>
+        <button type="submit" class="btn btn-danger btn-sm">Install Update</button>
         <span class="htmx-indicator ms-2">
             <span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span>
             <span class="ms-1 small">Downloading &amp; installing&hellip;</span>
         </span>
     </form>
     {% else %}
-    <div class="alert alert-info small py-2 mb-0">Firmware is up to date.</div>
+    <div class="alert alert-info small py-2 mb-0">Firmware and pages are up to date.</div>
     {% endif %}
     {% endif %}
 

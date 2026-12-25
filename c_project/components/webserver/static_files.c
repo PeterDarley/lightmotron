@@ -3,6 +3,7 @@
 #include "asset_cache.h"
 #include "esp_log.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,17 +32,44 @@ http_response_t *static_file_serve(const char *url_path, const char *if_none_mat
         snprintf(file_path, sizeof(file_path), "%s%s", WWW_BASE, url_path);
     }
 
+    /* /themes/... is served from the uploaded themes on the data partition
+     * first, then from the built-in www/themes (see asset_cache.h). An
+     * upload with the same name as a built-in theme or font overrides it. */
+    char user_theme_path[256] = "";
+    static const char themes_prefix[] = "/themes/";
+    if (strncmp(url_path, themes_prefix, sizeof(themes_prefix) - 1) == 0) {
+        snprintf(user_theme_path, sizeof(user_theme_path), "%s/%s",
+                 ASSET_USER_THEMES_DIR, url_path + sizeof(themes_prefix) - 1);
+    }
+
     /* Serve from the in-RAM asset cache, so a request never reads flash (see
      * asset_cache.h). A cache miss for an existing file falls through to the
      * flash path below; a miss for a non-existent file is a genuine 404. */
     size_t cached_size = 0;
-    const char *cached = asset_cache_get(file_path, &cached_size);
+    const char *cached = NULL;
+    if (user_theme_path[0]) {
+        cached = asset_cache_get(user_theme_path, &cached_size);
+        if (cached) {
+            snprintf(file_path, sizeof(file_path), "%s", user_theme_path);
+        }
+    }
+    if (!cached) {
+        cached = asset_cache_get(file_path, &cached_size);
+    }
     if (cached) {
         /* ETag from size only - assets are immutable within a firmware build,
          * and computing an mtime-based tag would require a stat() flash read
          * on every request, defeating the purpose of the cache. */
         char etag[48];
-        snprintf(etag, sizeof(etag), "\"%u\"", (unsigned)cached_size);
+        if (strncmp(file_path, ASSET_USER_THEMES_DIR "/", sizeof(ASSET_USER_THEMES_DIR)) == 0) {
+            /* Uploads can be replaced at runtime, possibly by a file of the
+             * same size; each replacement gets a new cache buffer, so its
+             * address distinguishes versions. */
+            snprintf(etag, sizeof(etag), "\"%u-%x\"", (unsigned)cached_size,
+                     (unsigned)(uintptr_t)cached);
+        } else {
+            snprintf(etag, sizeof(etag), "\"%u\"", (unsigned)cached_size);
+        }
 
         if (if_none_match && strcmp(if_none_match, etag) == 0) {
             http_response_t *resp = calloc(1, sizeof(http_response_t));
@@ -81,7 +109,9 @@ http_response_t *static_file_serve(const char *url_path, const char *if_none_mat
 
     /* Cache miss: check whether the file exists on flash at all. */
     struct stat st;
-    if (stat(file_path, &st) != 0) {
+    if (user_theme_path[0] && stat(user_theme_path, &st) == 0) {
+        snprintf(file_path, sizeof(file_path), "%s", user_theme_path);
+    } else if (stat(file_path, &st) != 0) {
         return NULL;
     }
 

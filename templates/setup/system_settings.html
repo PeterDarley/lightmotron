@@ -39,6 +39,19 @@
                 connects to whichever one is in range. Leave a row's password blank
                 to keep its existing saved password.
             </div>
+            <div class="mt-3 d-flex align-items-center gap-2 flex-wrap">
+                <button type="button" class="btn btn-sm btn-outline-warning"
+                        hx-post="/system_settings/wifi_setup"
+                        hx-target="#wifi-setup-status"
+                        hx-swap="innerHTML"
+                        {% if ss_wifi_offline %}hx-confirm="Go back to the WiFi setup page?"{% else %}hx-confirm="The device will leave its current WiFi network and start its own 'lightmotron-setup' network for choosing a new one. Lights keep running. Continue?"{% endif %}>
+                    Set up WiFi&hellip;
+                </button>
+                <span class="small text-muted">
+                    {% if ss_wifi_offline %}Running without WiFi on the <strong>lightmotron-setup</strong> network.{% else %}{% if ss_wifi_connected_ssid %}Connected to <strong>{{ ss_wifi_connected_ssid }}</strong>.{% endif %}{% endif %}
+                </span>
+            </div>
+            <div id="wifi-setup-status" class="mt-2"></div>
         </div>
 
         <h6 class="theme-section-heading mb-3">Network</h6>

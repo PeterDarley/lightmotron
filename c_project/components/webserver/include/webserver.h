@@ -78,9 +78,18 @@ typedef http_response_t *(*route_handler_t)(http_request_t *request);
 esp_err_t webserver_start(int port);
 
 /**
- * Stop the web server.
+ * Stop the web server. Blocks (up to ~3 s) until the listening socket is
+ * closed, so the port can be bound by something else right after. Open
+ * keep-alive connections close on their next request.
  */
 esp_err_t webserver_stop(void);
+
+/**
+ * Redirect GETs for unknown paths to `url` instead of answering 404
+ * (NULL or "" restores the 404). Used while the device is its own access
+ * point, so phone connectivity probes land on the home page.
+ */
+void webserver_set_fallback_redirect(const char *url);
 
 /**
  * Register a route with method and path.

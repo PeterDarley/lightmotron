@@ -14,6 +14,22 @@ Because Bootstrap is loaded first, then `app.css`, then your theme file, your ru
 without needing `!important` for most properties. The load order is managed by
 `templates/base/imports.html` via a context variable injected on every page.
 
+## Uploaded themes
+
+The **Upload Theme Files** form under **Setup → Theme** saves `.css` files to
+`/data/themes/` and font files to `/data/themes/fonts/` on the device. These folders
+are on the settings partition, not in the pages image, so pages updates (OTA or
+`flash_c.ps1`) don't erase them. They're served at the same URLs as the built-in
+files (`/themes/<name>.css`, `/themes/fonts/<font>`), and an upload with the same
+name as a built-in file replaces it. Deleting that upload brings the built-in back.
+A deleted built-in theme comes back with the next pages update.
+
+Firmware before this change saved uploads into the pages image, next to the
+built-in themes. On startup the firmware moves any such file that isn't one of this
+build's built-in themes to `/data/themes/` (`main/theme_migration.c`). An upload
+that had replaced a built-in file under the same name can't be told apart from it
+and isn't moved.
+
 ## Favicon (browser tab icon)
 
 A theme can set its own tab icon. Put an SVG next to the theme's stylesheet, with the

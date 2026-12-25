@@ -29,7 +29,13 @@ static const char *TAG = "captive_portal";
 
 static TaskHandle_t dns_task_handle = NULL;
 static TaskHandle_t http_task_handle = NULL;
-static bool portal_running = false;
+/* AP + DNS are up. */
+static volatile bool portal_running = false;
+/* The setup page's HTTP task owns port 80 (false once the user picks "Use
+ * without WiFi" and the normal web UI takes the port over). */
+static volatile bool portal_http_running = false;
+static volatile bool portal_offline = false;
+static captive_portal_offline_cb_t offline_cb = NULL;
 
 /* Networks discovered by scan_networks(), cached for the lifetime of the
  * portal session. Populated BEFORE the AP interface comes up, since once
@@ -283,6 +289,13 @@ static char *build_portal_html(void)
         "<input type=\"password\" name=\"password\" maxlength=\"64\" autocomplete=\"new-password\">"
         "<button type=\"submit\">Save &amp; Connect</button>"
         "</form>"
+        "<form method=\"POST\" action=\"/offline\">"
+        "<button type=\"submit\" style=\"background:#444;\">Use without WiFi</button>"
+        "</form>"
+        "<p class=\"note\" style=\"border-top:none;padding-top:0;margin-top:.5rem;\">"
+        "Opens the normal controls right here on the <strong>lightmotron-setup</strong> "
+        "network, with no internet connection. To come back to this page later, use "
+        "<em>Set up WiFi</em> in Setup &rarr; System Settings.</p>"
         "<p class=\"note\">After saving, the device will reboot and join your network. "
         "Try <strong>%s.local</strong>, <strong>%s.lan</strong>, <strong>%s.home</strong>, "
         "or just <strong>%s</strong> in your browser &mdash; whichever one works depends "
@@ -351,6 +364,29 @@ static char *build_saved_page(void)
 
     return page;
 }
+
+/**
+ * Page sent in answer to "Use without WiFi": by the time the browser follows
+ * its refresh, the normal web UI owns port 80.
+ */
+static const char OFFLINE_PAGE[] =
+    "<!DOCTYPE html><html lang=\"en\"><head>"
+    "<meta charset=\"UTF-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<meta http-equiv=\"refresh\" content=\"3;url=http://" AP_IP "/\">"
+    "<title>Opening Lightmotron</title>"
+    "<style>"
+    "body{font-family:sans-serif;background:#111;color:#eee;display:flex;justify-content:center;padding:2rem;margin:0;}"
+    ".card{background:#1e1e1e;border-radius:8px;padding:2rem;max-width:420px;width:100%;}"
+    "h1{margin-top:0;font-size:1.4rem;}p{color:#aaa;}a{color:#0d6efd;}"
+    "</style></head><body><div class=\"card\">"
+    "<h1>Opening the controls&hellip;</h1>"
+    "<p>Stay connected to <strong>lightmotron-setup</strong>. If nothing happens, open "
+    "<a href=\"http://" AP_IP "/\">http://" AP_IP "/</a>.</p>"
+    "<p>If this is your phone's sign-in pop-up, it may be easier to open that address "
+    "in your normal browser. Your phone may warn that the network has no internet; "
+    "choose to stay connected.</p>"
+    "</div></body></html>";
 
 /**
  * DNS server task — responds to ALL queries with the AP IP address.
@@ -544,6 +580,8 @@ static void http_task(void *pvParameters)
     if (bind(server_sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0) {
         ESP_LOGE(TAG, "HTTP bind failed");
         close(server_sock);
+        portal_http_running = false;
+        http_task_handle = NULL;
         vTaskDelete(NULL);
         return;
     }
@@ -552,8 +590,9 @@ static void http_task(void *pvParameters)
     ESP_LOGI(TAG, "Captive portal HTTP server started on port %d", HTTP_PORT);
 
     char recv_buf[2048];
+    bool go_offline = false;
 
-    while (portal_running) {
+    while (portal_running && portal_http_running && !go_offline) {
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         int client_sock = accept(server_sock, (struct sockaddr *)&client_addr, &client_len);
@@ -678,6 +717,17 @@ static void http_task(void *pvParameters)
                 response_status = 400;
             }
 
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/offline") == 0) {
+            char response[256];
+            int resp_len = snprintf(response, sizeof(response),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                "Content-Length: %d\r\nConnection: close\r\n\r\n",
+                (int)strlen(OFFLINE_PAGE));
+            send(client_sock, response, resp_len, 0);
+            send(client_sock, OFFLINE_PAGE, strlen(OFFLINE_PAGE), 0);
+            go_offline = true;
+            response_status = 200;
+
         } else if (strcmp(method, "GET") == 0 && (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0)) {
             char *html = build_portal_html();
             if (html) {
@@ -736,7 +786,65 @@ static void http_task(void *pvParameters)
     }
 
     close(server_sock);
+    portal_http_running = false;
+    http_task_handle = NULL;
+
+    if (go_offline) {
+        /* Port 80 is free now; hand it to the normal web UI. The AP and
+         * the DNS hijack stay up, so any name the phone looks up still
+         * reaches this device. */
+        ESP_LOGI(TAG, "Switching to the normal web UI without WiFi (AP stays up)");
+        portal_offline = true;
+        if (offline_cb) {
+            offline_cb();
+        } else {
+            ESP_LOGW(TAG, "No offline handler registered");
+        }
+    }
     vTaskDelete(NULL);
+}
+
+/* Start the setup page's HTTP task (port 80 must be free). */
+static esp_err_t start_http_task(void)
+{
+    portal_http_running = true;
+    /* 16384, not the original 6144: wifi_manager_save_network() ->
+     * persistent_dict_save() -> json_write_file() now runs LittleFS's
+     * write path (lfs_dir_commit/lfs_dir_relocatingcommit/lfs_bd_sync/...),
+     * which is meaningfully deeper than SPIFFS's was -- overflowed the
+     * previous size (canary-triggered panic while saving WiFi credentials
+     * from the captive portal). See LITTLEFS_MIGRATION_NOTES.md. */
+    if (xTaskCreate(http_task, "portal_http", 16384, NULL, 5, &http_task_handle) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to start portal HTTP task");
+        portal_http_running = false;
+        http_task_handle = NULL;
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+void captive_portal_set_offline_handler(captive_portal_offline_cb_t cb)
+{
+    offline_cb = cb;
+}
+
+bool captive_portal_is_offline(void)
+{
+    return portal_running && portal_offline;
+}
+
+esp_err_t captive_portal_enter_setup(void)
+{
+    if (!portal_running) {
+        /* On a WiFi network: leave it and bring up the access point. */
+        return captive_portal_start();
+    }
+    if (portal_http_running) {
+        return ESP_OK;
+    }
+    ESP_LOGI(TAG, "Returning to the WiFi setup page");
+    portal_offline = false;
+    return start_http_task();
 }
 
 esp_err_t captive_portal_start(void)
@@ -787,14 +895,22 @@ esp_err_t captive_portal_start(void)
     /* Scan BEFORE the AP comes up -- once the AP is running the radio is
      * busy and a station scan returns no results (see scan_networks()). */
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    /* WiFi is already started when this is entered from a connected
+     * network (Set up WiFi in System Settings); don't abort on that. */
+    esp_err_t start_ret = esp_wifi_start();
+    if (start_ret != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_start: %s", esp_err_to_name(start_ret));
+    }
 
     /* wifi_manager's connection-timeout path (wifi_manager.c) marks its own
      * state FAILED but never calls esp_wifi_disconnect() -- the STA can
      * still be internally busy from that unresolved connection attempt,
      * which is a known way for esp_wifi_scan_start() to silently return
-     * zero results. Force a clean, idle STA state before scanning. */
-    esp_wifi_disconnect();
+     * zero results. Force a clean, idle STA state before scanning. Going
+     * through wifi_manager (not esp_wifi_disconnect() directly) also stops
+     * its auto-reconnect when leaving a connected network. */
+    wifi_manager_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(300)); /* let the disconnect settle before scanning */
     scan_networks();
 
     wifi_config_t wifi_config = {
@@ -831,21 +947,15 @@ esp_err_t captive_portal_start(void)
     /* Start DNS hijack task */
     xTaskCreate(dns_task, "dns_task", 4096, NULL, 5, &dns_task_handle);
 
-    /* Start HTTP task */
-    /* 16384, not the original 6144: wifi_manager_save_network() ->
-     * persistent_dict_save() -> json_write_file() now runs LittleFS's
-     * write path (lfs_dir_commit/lfs_dir_relocatingcommit/lfs_bd_sync/...),
-     * which is meaningfully deeper than SPIFFS's was -- overflowed the
-     * previous size (canary-triggered panic while saving WiFi credentials
-     * from the captive portal). See LITTLEFS_MIGRATION_NOTES.md. */
-    xTaskCreate(http_task, "portal_http", 16384, NULL, 5, &http_task_handle);
-
-    return ESP_OK;
+    portal_offline = false;
+    return start_http_task();
 }
 
 esp_err_t captive_portal_stop(void)
 {
     portal_running = false;
+    portal_http_running = false;
+    portal_offline = false;
     vTaskDelay(pdMS_TO_TICKS(500));
 
     if (dns_task_handle) {
