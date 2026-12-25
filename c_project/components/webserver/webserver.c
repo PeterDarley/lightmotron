@@ -11,10 +11,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -23,45 +25,44 @@
 static const char *TAG = "webserver";
 
 #define MAX_ROUTES 128
-/* Sized for the heaviest page renders (e.g. /setup). Template includes nest
- * only ~3 deep at peak (setup.html -> base_head.html -> imports.html; the
- * dozen summary includes in setup.html are sequential and unwind between
- * each), so a handful of template_engine.c stack frames with their
- * 256-512 byte local buffers is the real ceiling - a few KB. 12KB leaves
- * ~4x margin (verified via uxTaskGetStackHighWaterMark, logged below when
- * headroom runs low).
+/* Request handling: a fixed pool of WORKER_COUNT worker tasks, created once
+ * and never deleted, handles requests; idle keep-alive connections wait in
+ * the accept loop (server_task, via select()) and cost no task or stack.
  *
- * This MUST come from INTERNAL RAM: xTaskCreate() stacks are never placed in
- * PSRAM, and must not be here anyway, since a settings write on another task
- * can disable the flash cache (and thus PSRAM access) while a client task is
- * mid-request. Because the whole 512KB internal heap is shared with WiFi/
- * lwip/mDNS and gets fragmented, an oversized stack fails to find a
- * *contiguous* block even when plenty of total RAM is free - which is why
- * this was cut from 20KB (that caused "Failed to spawn client task" under
- * the parallel asset requests a single page load fires off). MAX_CLIENT_TASKS
- * caps how many run at once. */
-#define CLIENT_TASK_STACK_SIZE 12288
-/* Idle keep-alive connections block a client task (and thus a slot below) in
- * request_parse() for this long waiting for the next request. Kept short so a
- * browser's pool of idle keep-alive sockets releases slots quickly - a page's
- * asset burst all arrives within ~1s, so 3s still gets full connection reuse
- * during a load without pinning slots long after it. */
-#define KEEPALIVE_TIMEOUT_SEC 3
-/* Cap on concurrent client handler tasks. Bounds internal-RAM use
- * (MAX_CLIENT_TASKS * CLIENT_TASK_STACK_SIZE worst case = ~72KB) so a burst of
- * browser connections can't exhaust internal DRAM and start failing
- * xTaskCreate(). Set to 6 to match Chrome/Firefox's 6-connections-per-host
- * limit: a single page load opens up to 6 parallel keep-alive sockets, so a
- * lower cap dropped the surplus every load (browsers retry, but that showed as
- * occasional missing CSS/JS). Tracked with a counting semaphore
- * (client_slots). Affordable now that the stack is 12KB, not 20KB. */
-#define MAX_CLIENT_TASKS 6
-/* Retries when a client task can't be created because internal RAM is too
- * fragmented for its stack right now (see the accept loop): up to
- * (CLIENT_SPAWN_ATTEMPTS - 1) * CLIENT_SPAWN_RETRY_MS = 500ms of waiting
- * for other client tasks to finish and free their stacks. */
-#define CLIENT_SPAWN_ATTEMPTS 11
-#define CLIENT_SPAWN_RETRY_MS 50
+ * This replaced one task per connection, created on accept and deleted when
+ * the connection closed. Every open connection (including ones sitting idle
+ * in keep-alive) held a 12KB stack, and creating/freeing up to six of them
+ * per page load, interleaved with WiFi/lwip buffers, fragmented internal
+ * RAM until no 12KB block existed even with 30KB+ free ("Failed to spawn
+ * client task", pages failing to load). Fixed stacks can't fragment.
+ *
+ * WORKER_STACK_SIZE is sized for the heaviest page renders (e.g. /setup).
+ * Template includes nest only ~3 deep at peak (setup.html -> base_head.html
+ * -> imports.html; the dozen summary includes in setup.html are sequential
+ * and unwind between each), so a handful of template_engine.c stack frames
+ * with their 256-512 byte local buffers is the real ceiling - a few KB.
+ * 12KB leaves ~4x margin (checked via uxTaskGetStackHighWaterMark, logged
+ * below when headroom runs low).
+ *
+ * Stacks MUST be internal RAM, not PSRAM: a handler that writes settings
+ * runs flash operations, which disable the cache PSRAM is accessed
+ * through. */
+#define WORKER_STACK_SIZE 12288
+/* Requests are served from RAM (asset_cache) and finish in milliseconds, so
+ * a few workers keep up with a page load's burst of parallel requests; one
+ * handler that blocks for long (an OTA install) still leaves the rest.
+ * Costs WORKER_COUNT * WORKER_STACK_SIZE = 48KB of internal RAM, reserved
+ * once (less than the 72KB the old per-connection tasks peaked at). */
+#define WORKER_COUNT 4
+/* Open connections the accept loop tracks between requests. Browsers open
+ * up to 6 per host; lwIP has 16 sockets in total (CONFIG_LWIP_MAX_SOCKETS),
+ * shared with the listen socket, DNS, OTA and the rest. When full, the
+ * longest-idle connection is closed to make room (the browser reopens). */
+#define MAX_OPEN_CONNECTIONS 8
+/* How long a worker waits for the rest of a request once its first bytes
+ * arrive, and how long an idle keep-alive connection is kept open. */
+#define REQUEST_READ_TIMEOUT_SEC 3
+#define KEEPALIVE_IDLE_SEC 5
 
 typedef struct {
     http_method_t method;
@@ -81,10 +82,11 @@ static TaskHandle_t server_task_handle = NULL;
  * connectivity probes (/generate_204, /hotspot-detect.html, ...) then land
  * on the home page instead of a 404. */
 static char fallback_redirect[64] = "";
-/* Counting semaphore of available client-handler slots (see MAX_CLIENT_TASKS).
- * A slot is taken before spawning a client task and released when that task
- * exits, capping concurrent connections and the internal RAM they consume. */
-static SemaphoreHandle_t client_slots = NULL;
+/* Sockets with a request waiting, from the accept loop to the workers; and
+ * keep-alive sockets handed back by the workers after a request. */
+static QueueHandle_t ready_queue = NULL;
+static QueueHandle_t return_queue = NULL;
+static bool workers_started = false;
 
 void webserver_add_route(http_method_t method, const char *path, route_handler_t handler)
 {
@@ -274,142 +276,176 @@ static const char *http_method_name(http_method_t method)
 }
 
 /**
- * Handle a single client connection (keep-alive loop).
+ * Read and answer one request on client_sock. Returns true if the
+ * connection should stay open for another request (keep-alive).
  */
-static void client_task(void *pvParameters)
+static bool handle_one_request(int client_sock)
 {
-    int client_sock = (int)(intptr_t)pvParameters;
-
-    /* Resolved once per connection (not per request) since it can't change
-     * across a keep-alive connection's requests. */
     char client_ip[16] = "?";
     struct sockaddr_in peer_addr;
     socklen_t peer_len = sizeof(peer_addr);
     if (getpeername(client_sock, (struct sockaddr *)&peer_addr, &peer_len) == 0) {
-        strncpy(client_ip, inet_ntoa(peer_addr.sin_addr), sizeof(client_ip) - 1);
+        /* _r: inet_ntoa()'s static buffer isn't safe with several workers. */
+        inet_ntoa_r(peer_addr.sin_addr, client_ip, sizeof(client_ip));
     }
 
-    /* Set receive timeout for keep-alive */
-    struct timeval timeout = {
-        .tv_sec = KEEPALIVE_TIMEOUT_SEC,
-        .tv_usec = 0,
-    };
-    setsockopt(client_sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    /* Parse request */
+    http_request_t *req = request_parse(client_sock);
+    if (!req) {
+        return false; /* Connection closed, timed out or malformed */
+    }
 
-    while (true) {
-        /* Parse request */
-        http_request_t *req = request_parse(client_sock);
-        if (!req) {
-            break; /* Connection closed or timeout */
-        }
-
-        /* The server was stopped (port 80 handed to the WiFi setup portal)
-         * while this keep-alive connection sat open. Close without
-         * answering: the browser retries on a new connection, which reaches
-         * whatever now owns the port. */
-        if (!server_running) {
-            request_free(req);
-            break;
-        }
-
-        http_response_t *resp = NULL;
-
-        /* Determine keep-alive default from HTTP version, matching
-         * lib/webserver.py's _read_request: HTTP/1.1 defaults to keep-alive
-         * unless "Connection: close"; anything else (HTTP/1.0) defaults to
-         * close unless "Connection: keep-alive". */
-        const char *conn = req->headers ? json_get_string(req->headers, "connection", "") : "";
-        bool keep_alive;
-        if (req->is_http_1_1) {
-            keep_alive = strcasecmp(conn, "close") != 0;
-        } else {
-            keep_alive = strcasecmp(conn, "keep-alive") == 0;
-        }
-
-        /* Try to find a route handler */
-        route_handler_t handler = find_route(req->method, req->path);
-
-        if (handler) {
-            resp = handler(req);
-        } else if (req->method == HTTP_METHOD_GET) {
-            /* Try static file */
-            const char *if_none_match = NULL;
-            if (req->headers) {
-                cJSON *inm = cJSON_GetObjectItem(req->headers, "if-none-match");
-                if (inm && inm->valuestring) {
-                    if_none_match = inm->valuestring;
-                }
-            }
-            resp = static_file_serve(req->path, if_none_match);
-            if (!resp) {
-                if (strcmp(req->path, "/") == 0 || strcmp(req->path, "/index.html") == 0) {
-                    /* lib/webserver.py's _load_index() falls back to a
-                     * hardcoded placeholder page (200 OK) instead of 404 when
-                     * www/index.html is missing from the filesystem, and
-                     * sends it with the negotiated keep-alive state — unlike
-                     * the genuine-404 paths below, which always force the
-                     * connection closed. */
-                    resp = response_create(200, "text/html",
-                                            "<html><body><h1>OK</h1></body></html>");
-                } else if (fallback_redirect[0]) {
-                    resp = response_redirect(fallback_redirect);
-                    keep_alive = false;
-                } else {
-                    resp = response_create(404, "text/html", "<h1>404 Not Found</h1>");
-                    keep_alive = false;
-                }
-            }
-        } else {
-            resp = response_create(404, "text/html", "<h1>404 Not Found</h1>");
-            keep_alive = false;
-        }
-
-        if (resp) {
-            ESP_LOGI(TAG, "%s %s %s -> %d", client_ip, http_method_name(req->method),
-                     req->path, resp->status_code);
-            send_response(client_sock, resp, keep_alive);
-            response_free(resp);
-        } else {
-            /* Route handler returned NULL: lib/webserver.py's _send_result
-             * treats a None handler return value as 204 No Content rather
-             * than sending nothing at all — an empty reply would otherwise
-             * leave the client with no response bytes for a request it made. */
-            ESP_LOGI(TAG, "%s %s %s -> 204", client_ip, http_method_name(req->method), req->path);
-            http_response_t *no_content = response_create(204, "text/plain", NULL);
-            if (no_content) {
-                strncpy(no_content->reason, "No Content", sizeof(no_content->reason) - 1);
-                send_response(client_sock, no_content, keep_alive);
-                response_free(no_content);
-            }
-        }
-
+    /* The server was stopped (port 80 handed to the WiFi setup portal)
+     * while this keep-alive connection sat open. Close without
+     * answering: the browser retries on a new connection, which reaches
+     * whatever now owns the port. */
+    if (!server_running) {
         request_free(req);
+        return false;
+    }
 
-        if (!keep_alive) {
-            break;
+    http_response_t *resp = NULL;
+
+    /* Determine keep-alive default from HTTP version, matching
+     * lib/webserver.py's _read_request: HTTP/1.1 defaults to keep-alive
+     * unless "Connection: close"; anything else (HTTP/1.0) defaults to
+     * close unless "Connection: keep-alive". */
+    const char *conn = req->headers ? json_get_string(req->headers, "connection", "") : "";
+    bool keep_alive;
+    if (req->is_http_1_1) {
+        keep_alive = strcasecmp(conn, "close") != 0;
+    } else {
+        keep_alive = strcasecmp(conn, "keep-alive") == 0;
+    }
+
+    /* Try to find a route handler */
+    route_handler_t handler = find_route(req->method, req->path);
+
+    if (handler) {
+        resp = handler(req);
+    } else if (req->method == HTTP_METHOD_GET) {
+        /* Try static file */
+        const char *if_none_match = NULL;
+        if (req->headers) {
+            cJSON *inm = cJSON_GetObjectItem(req->headers, "if-none-match");
+            if (inm && inm->valuestring) {
+                if_none_match = inm->valuestring;
+            }
+        }
+        resp = static_file_serve(req->path, if_none_match);
+        if (!resp) {
+            if (strcmp(req->path, "/") == 0 || strcmp(req->path, "/index.html") == 0) {
+                /* lib/webserver.py's _load_index() falls back to a
+                 * hardcoded placeholder page (200 OK) instead of 404 when
+                 * www/index.html is missing from the filesystem, and
+                 * sends it with the negotiated keep-alive state — unlike
+                 * the genuine-404 paths below, which always force the
+                 * connection closed. */
+                resp = response_create(200, "text/html",
+                                        "<html><body><h1>OK</h1></body></html>");
+            } else if (fallback_redirect[0]) {
+                resp = response_redirect(fallback_redirect);
+                keep_alive = false;
+            } else {
+                resp = response_create(404, "text/html", "<h1>404 Not Found</h1>");
+                keep_alive = false;
+            }
+        }
+    } else {
+        resp = response_create(404, "text/html", "<h1>404 Not Found</h1>");
+        keep_alive = false;
+    }
+
+    if (resp) {
+        ESP_LOGI(TAG, "%s %s %s -> %d", client_ip, http_method_name(req->method),
+                 req->path, resp->status_code);
+        send_response(client_sock, resp, keep_alive);
+        response_free(resp);
+    } else {
+        /* Route handler returned NULL: lib/webserver.py's _send_result
+         * treats a None handler return value as 204 No Content rather
+         * than sending nothing at all — an empty reply would otherwise
+         * leave the client with no response bytes for a request it made. */
+        ESP_LOGI(TAG, "%s %s %s -> 204", client_ip, http_method_name(req->method), req->path);
+        http_response_t *no_content = response_create(204, "text/plain", NULL);
+        if (no_content) {
+            strncpy(no_content->reason, "No Content", sizeof(no_content->reason) - 1);
+            send_response(client_sock, no_content, keep_alive);
+            response_free(no_content);
         }
     }
 
-    close(client_sock);
-
-    /* Warn if this request came close to overflowing the stack, so an
-     * undersized CLIENT_TASK_STACK_SIZE surfaces as a log line rather than a
-     * corruption crash. High-water mark is the minimum free stack (in words)
-     * ever seen for this task. */
-    UBaseType_t stack_left_words = uxTaskGetStackHighWaterMark(NULL);
-    if (stack_left_words * sizeof(StackType_t) < 2048) {
-        ESP_LOGW(TAG, "Client task stack low: %u bytes headroom (raise CLIENT_TASK_STACK_SIZE)",
-                 (unsigned)(stack_left_words * sizeof(StackType_t)));
-    }
-
-    if (client_slots) {
-        xSemaphoreGive(client_slots);   /* Release the slot taken in server_task */
-    }
-    vTaskDelete(NULL);
+    request_free(req);
+    return keep_alive;
 }
 
 /**
- * Server accept loop task.
+ * Worker: takes sockets that have a request waiting, answers one request,
+ * then hands keep-alive connections back to the accept loop. Runs forever,
+ * across webserver_stop()/webserver_start().
+ */
+static void worker_task(void *pvParameters)
+{
+    (void)pvParameters;
+    size_t lowest_headroom = WORKER_STACK_SIZE;
+
+    for (;;) {
+        int client_sock;
+        if (xQueueReceive(ready_queue, &client_sock, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        bool keep_alive = handle_one_request(client_sock);
+        if (!(keep_alive && server_running &&
+              xQueueSend(return_queue, &client_sock, 0) == pdTRUE)) {
+            close(client_sock);
+        }
+
+        /* Warn when a request came close to overflowing the stack, so an
+         * undersized WORKER_STACK_SIZE shows up as a log line rather than a
+         * corruption crash (once per new low, not on every request). */
+        size_t headroom = uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t);
+        if (headroom < 2048 && headroom < lowest_headroom) {
+            ESP_LOGW(TAG, "Worker stack low: %u bytes headroom (raise WORKER_STACK_SIZE)",
+                     (unsigned)headroom);
+        }
+        if (headroom < lowest_headroom) lowest_headroom = headroom;
+    }
+}
+
+/* Connections the accept loop holds between requests. */
+typedef struct {
+    int sock;
+    TickType_t idle_since;
+} open_conn_t;
+
+/* Close the longest-idle connection to make room for a new one. */
+static void drop_oldest_conn(open_conn_t *conns, int *count)
+{
+    int oldest = 0;
+    for (int i = 1; i < *count; i++) {
+        if ((TickType_t)(conns[i].idle_since - conns[oldest].idle_since) > (TickType_t)0x7FFFFFFF) {
+            oldest = i;
+        }
+    }
+    close(conns[oldest].sock);
+    conns[oldest] = conns[--(*count)];
+}
+
+static void add_conn(open_conn_t *conns, int *count, int sock)
+{
+    if (*count >= MAX_OPEN_CONNECTIONS) {
+        drop_oldest_conn(conns, count);
+    }
+    conns[*count].sock = sock;
+    conns[*count].idle_since = xTaskGetTickCount();
+    (*count)++;
+}
+
+/**
+ * Server accept loop task. Accepts connections and watches every open one
+ * with select(); when one has a request waiting it goes to a worker (see
+ * worker_task), and comes back here afterwards if it's keep-alive.
  */
 static void server_task(void *pvParameters)
 {
@@ -418,82 +454,93 @@ static void server_task(void *pvParameters)
     int listen_sock = (int)(intptr_t)pvParameters;
     ESP_LOGI(TAG, "Server accept loop started");
 
-    while (server_running) {
-        struct sockaddr_in client_addr;
-        socklen_t client_len = sizeof(client_addr);
+    open_conn_t conns[MAX_OPEN_CONNECTIONS];
+    int conn_count = 0;
 
-        int client_sock = accept(listen_sock,
-                                  (struct sockaddr *)&client_addr, &client_len);
-        if (client_sock < 0) {
-            /* EAGAIN is the 1 s accept timeout (set in webserver_start())
-             * that lets this loop notice server_running going false. */
-            if (server_running && errno != EAGAIN && errno != EWOULDBLOCK) {
-                ESP_LOGW(TAG, "Accept failed, retrying...");
+    while (server_running) {
+        /* Take back connections the workers have finished a request on. */
+        int returned;
+        while (xQueueReceive(return_queue, &returned, 0) == pdTRUE) {
+            add_conn(conns, &conn_count, returned);
+        }
+
+        /* Close connections that have sat idle too long. */
+        TickType_t now = xTaskGetTickCount();
+        for (int i = conn_count - 1; i >= 0; i--) {
+            if (now - conns[i].idle_since > pdMS_TO_TICKS(KEEPALIVE_IDLE_SEC * 1000)) {
+                close(conns[i].sock);
+                conns[i] = conns[--conn_count];
+            }
+        }
+
+        fd_set read_fds;
+        FD_ZERO(&read_fds);
+        FD_SET(listen_sock, &read_fds);
+        int max_fd = listen_sock;
+        for (int i = 0; i < conn_count; i++) {
+            FD_SET(conns[i].sock, &read_fds);
+            if (conns[i].sock > max_fd) max_fd = conns[i].sock;
+        }
+
+        /* Short timeout: connections handed back by workers are only picked
+         * up between select() calls. */
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 50 * 1000 };
+        int ready = select(max_fd + 1, &read_fds, NULL, NULL, &tv);
+        if (ready < 0) {
+            if (server_running && errno != EINTR) {
+                ESP_LOGW(TAG, "select() failed (errno %d), retrying...", errno);
                 vTaskDelay(pdMS_TO_TICKS(100));
             }
             continue;
         }
-
-        if (!server_running) {
-            close(client_sock);
-            break;
-        }
-
-        ESP_LOGD(TAG, "Client connected from " IPSTR,
-                 IP2STR((esp_ip4_addr_t *)&client_addr.sin_addr));
-
-        /* Cap concurrency: wait briefly for a free slot. If none frees up,
-         * drop this connection (close the socket so it isn't leaked - the
-         * browser will retry) rather than over-committing internal RAM. */
-        if (client_slots && xSemaphoreTake(client_slots, pdMS_TO_TICKS(200)) != pdTRUE) {
-            ESP_LOGW(TAG, "At max %d clients, dropping connection", MAX_CLIENT_TASKS);
-            close(client_sock);
+        if (ready == 0 || !server_running) {
             continue;
         }
 
-        /* Spawn client handler task. On failure (typically low internal RAM),
-         * close the socket and release the slot - NOT doing so previously
-         * leaked an LWIP socket per failure until accept() stopped working
-         * entirely (matches lib/webserver.py, which always closes the
-         * socket via _handle_client's finally). */
-        /* The stack needs one contiguous CLIENT_TASK_STACK_SIZE block of
-         * internal RAM. During a page load's burst of parallel requests the
-         * heap is fragmented by the other client tasks' stacks and WiFi/lwip
-         * buffers, so a block that size may briefly not exist even with
-         * 30KB+ free. Those tasks finish within milliseconds and free their
-         * stacks, so retry for a short while before dropping the
-         * connection. */
-        BaseType_t created = pdFAIL;
-        for (int attempt = 0; attempt < CLIENT_SPAWN_ATTEMPTS; attempt++) {
-            if (attempt > 0) vTaskDelay(pdMS_TO_TICKS(CLIENT_SPAWN_RETRY_MS));
-            created = xTaskCreate(client_task, "http_client",
-                                  CLIENT_TASK_STACK_SIZE, (void *)(intptr_t)client_sock,
-                                  4, NULL);
-            if (created == pdPASS) {
-                if (attempt > 0) {
-                    ESP_LOGI(TAG, "Spawned client task after %d retries", attempt);
-                }
-                break;
+        /* Requests waiting on open connections go to the workers. */
+        for (int i = conn_count - 1; i >= 0; i--) {
+            if (!FD_ISSET(conns[i].sock, &read_fds)) continue;
+            int sock = conns[i].sock;
+            conns[i] = conns[--conn_count];
+            /* ready_queue holds every socket that can exist, so this only
+             * fails if something is badly wrong; don't leak the socket. */
+            if (xQueueSend(ready_queue, &sock, pdMS_TO_TICKS(100)) != pdTRUE) {
+                ESP_LOGW(TAG, "Request queue full, dropping connection");
+                close(sock);
             }
         }
-        if (created != pdPASS) {
-            ESP_LOGW(TAG, "Failed to spawn client task after %d attempts, dropping connection "
-                     "(free internal=%u, largest block=%u)",
-                     CLIENT_SPAWN_ATTEMPTS,
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-            close(client_sock);
-            if (client_slots) {
-                xSemaphoreGive(client_slots);
+
+        if (FD_ISSET(listen_sock, &read_fds)) {
+            struct sockaddr_in client_addr;
+            socklen_t client_len = sizeof(client_addr);
+            int client_sock = accept(listen_sock, (struct sockaddr *)&client_addr, &client_len);
+            if (client_sock >= 0) {
+                /* Blocking, with a read timeout, for the worker's request
+                 * parsing (the listen socket itself is non-blocking). */
+                int flags = fcntl(client_sock, F_GETFL, 0);
+                if (flags >= 0) fcntl(client_sock, F_SETFL, flags & ~O_NONBLOCK);
+                struct timeval timeout = { .tv_sec = REQUEST_READ_TIMEOUT_SEC, .tv_usec = 0 };
+                setsockopt(client_sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+                add_conn(conns, &conn_count, client_sock);
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                ESP_LOGW(TAG, "Accept failed (errno %d)", errno);
             }
         }
     }
 
+    for (int i = 0; i < conn_count; i++) {
+        close(conns[i].sock);
+    }
+    int leftover;
+    while (xQueueReceive(return_queue, &leftover, 0) == pdTRUE) {
+        close(leftover);
+    }
     close(listen_sock);
     ESP_LOGI(TAG, "Server accept loop stopped");
     server_task_handle = NULL;
     vTaskDelete(NULL);
 }
+
 
 esp_err_t webserver_start(int port)
 {
@@ -509,12 +556,36 @@ esp_err_t webserver_start(int port)
         }
     }
 
-    if (!client_slots) {
-        client_slots = xSemaphoreCreateCounting(MAX_CLIENT_TASKS, MAX_CLIENT_TASKS);
-        if (!client_slots) {
-            ESP_LOGE(TAG, "Failed to create client_slots");
+    /* Queues and workers are created once and kept across stop/start (the
+     * WiFi setup portal stops and restarts the server). */
+    if (!ready_queue) {
+        ready_queue = xQueueCreate(MAX_OPEN_CONNECTIONS + WORKER_COUNT, sizeof(int));
+        return_queue = xQueueCreate(MAX_OPEN_CONNECTIONS + WORKER_COUNT, sizeof(int));
+        if (!ready_queue || !return_queue) {
+            ESP_LOGE(TAG, "Failed to create request queues");
             return ESP_ERR_NO_MEM;
         }
+    }
+    if (!workers_started) {
+        int created = 0;
+        for (int i = 0; i < WORKER_COUNT; i++) {
+            char name[16];
+            snprintf(name, sizeof(name), "http_worker%d", i);
+            if (xTaskCreate(worker_task, name, WORKER_STACK_SIZE, NULL, 4, NULL) == pdPASS) {
+                created++;
+            }
+        }
+        if (created == 0) {
+            ESP_LOGE(TAG, "Failed to create any request workers");
+            return ESP_ERR_NO_MEM;
+        }
+        if (created < WORKER_COUNT) {
+            ESP_LOGW(TAG, "Only %d of %d request workers created", created, WORKER_COUNT);
+        }
+        workers_started = true;
+        ESP_LOGI(TAG, "%d request workers ready (free internal=%u, largest block=%u)", created,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     }
 
     /* Create server socket */
@@ -539,20 +610,21 @@ esp_err_t webserver_start(int port)
         return ESP_FAIL;
     }
 
-    if (listen(server_socket, 4) < 0) {
+    if (listen(server_socket, 8) < 0) {
         ESP_LOGE(TAG, "Listen failed");
         close(server_socket);
         return ESP_FAIL;
     }
 
-    /* accept() gives up after 1 s so the loop can see webserver_stop(). */
-    struct timeval accept_timeout = { .tv_sec = 1, .tv_usec = 0 };
-    setsockopt(server_socket, SOL_SOCKET, SO_RCVTIMEO, &accept_timeout, sizeof(accept_timeout));
+    /* Non-blocking: the accept loop only calls accept() after select()
+     * reports a pending connection, and must never block in it. */
+    int listen_flags = fcntl(server_socket, F_GETFL, 0);
+    if (listen_flags >= 0) fcntl(server_socket, F_SETFL, listen_flags | O_NONBLOCK);
 
     server_running = true;
 
     /* Start accept loop on core 1 */
-    if (xTaskCreatePinnedToCore(server_task, "http_server", 4096,
+    if (xTaskCreatePinnedToCore(server_task, "http_server", 5120,
                                 (void *)(intptr_t)server_socket, 5,
                                 &server_task_handle, 1) != pdPASS) {
         ESP_LOGE(TAG, "Failed to start server task");
@@ -570,7 +642,7 @@ esp_err_t webserver_stop(void)
 {
     server_running = false;
 
-    /* Wait (up to ~3 s; accept times out every 1 s) for the accept loop to
+    /* Wait (up to ~3 s; select() wakes every 50 ms) for the accept loop to
      * exit and close the listening socket, so port 80 is free for whoever
      * binds it next. */
     for (int i = 0; i < 30 && server_task_handle; i++) {
