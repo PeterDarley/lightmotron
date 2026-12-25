@@ -56,6 +56,12 @@ static const char *TAG = "webserver";
  * occasional missing CSS/JS). Tracked with a counting semaphore
  * (client_slots). Affordable now that the stack is 12KB, not 20KB. */
 #define MAX_CLIENT_TASKS 6
+/* Retries when a client task can't be created because internal RAM is too
+ * fragmented for its stack right now (see the accept loop): up to
+ * (CLIENT_SPAWN_ATTEMPTS - 1) * CLIENT_SPAWN_RETRY_MS = 500ms of waiting
+ * for other client tasks to finish and free their stacks. */
+#define CLIENT_SPAWN_ATTEMPTS 11
+#define CLIENT_SPAWN_RETRY_MS 50
 
 typedef struct {
     http_method_t method;
@@ -450,11 +456,30 @@ static void server_task(void *pvParameters)
          * leaked an LWIP socket per failure until accept() stopped working
          * entirely (matches lib/webserver.py, which always closes the
          * socket via _handle_client's finally). */
-        if (xTaskCreate(client_task, "http_client",
-                        CLIENT_TASK_STACK_SIZE, (void *)(intptr_t)client_sock,
-                        4, NULL) != pdPASS) {
-            ESP_LOGW(TAG, "Failed to spawn client task, dropping connection "
+        /* The stack needs one contiguous CLIENT_TASK_STACK_SIZE block of
+         * internal RAM. During a page load's burst of parallel requests the
+         * heap is fragmented by the other client tasks' stacks and WiFi/lwip
+         * buffers, so a block that size may briefly not exist even with
+         * 30KB+ free. Those tasks finish within milliseconds and free their
+         * stacks, so retry for a short while before dropping the
+         * connection. */
+        BaseType_t created = pdFAIL;
+        for (int attempt = 0; attempt < CLIENT_SPAWN_ATTEMPTS; attempt++) {
+            if (attempt > 0) vTaskDelay(pdMS_TO_TICKS(CLIENT_SPAWN_RETRY_MS));
+            created = xTaskCreate(client_task, "http_client",
+                                  CLIENT_TASK_STACK_SIZE, (void *)(intptr_t)client_sock,
+                                  4, NULL);
+            if (created == pdPASS) {
+                if (attempt > 0) {
+                    ESP_LOGI(TAG, "Spawned client task after %d retries", attempt);
+                }
+                break;
+            }
+        }
+        if (created != pdPASS) {
+            ESP_LOGW(TAG, "Failed to spawn client task after %d attempts, dropping connection "
                      "(free internal=%u, largest block=%u)",
+                     CLIENT_SPAWN_ATTEMPTS,
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
             close(client_sock);
