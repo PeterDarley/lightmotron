@@ -2,13 +2,6 @@
 <div class="container mt-4">
     <h1>Status</h1>
 
-    {% if restore_message %}
-    <div class="alert alert-{{ restore_class }} alert-dismissible fade show mt-3" role="alert">
-        {{ restore_message }}
-        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-    </div>
-    {% endif %}
-
     <div class="row g-4 dashboard-card-grid">
         <div class="col dashboard-card-col">
             <div class="card setup-card status-card h-100">
@@ -125,24 +118,6 @@
             </div>
         </div>
         {% endif %}
-
-        <div class="col dashboard-card-col">
-            <div class="card setup-card status-card h-100">
-                <div class="card-header">Backup &amp; Restore</div>
-                <div class="card-body">
-                    <p class="small text-muted mb-2">Download or restore all settings (scenes, effects, filters, colors, ranges).</p>
-                    <a href="/backup" class="btn btn-outline-primary btn-sm mb-3">Download Backup</a>
-                    <form hx-post="/restore/confirm" hx-target="#restore-confirm-area" hx-swap="innerHTML" class="mb-2" enctype="multipart/form-data">
-                        <div class="mb-2">
-                            <label for="backup-file" class="form-label small">Select backup JSON file to restore:</label>
-                            <input class="form-control form-control-sm" type="file" id="backup-file" name="backup_file" accept=".json,application/json" required>
-                        </div>
-                        <button type="submit" class="btn btn-outline-danger btn-sm">Review Restore</button>
-                    </form>
-                    <div id="restore-confirm-area"></div>
-                </div>
-            </div>
-        </div>
     </div>
 </div>
 {% include 'base/base_foot.html' %}

@@ -95,13 +95,13 @@ Configure everything: custom colors, named LED ranges, effects, filters, scenes,
 ![Scenes](docs/screenshots/setup-scenes.png)
 ![Theme picker](docs/screenshots/setup-theme.png)
 
-System Settings on this page also covers WiFi credentials, hostname, NeoPixel strip wiring, and audio module pin assignments — changes there take effect on the next reboot.
+System Settings on this page also covers WiFi credentials, hostname, NeoPixel strip wiring, and audio module pin assignments — changes there take effect on the next reboot. It's also where you download or restore your entire configuration as a JSON backup file — restoring never overwrites WiFi credentials, so a backup is safe to move between devices.
 
 **IP address announcement**: if audio modules are configured and the device's IP address has changed since it last booted, it announces the new address by voice automatically (each octet's digits, repeated once after 15 seconds). Use **Mark Current IP as Announced** on the Setup page if you don't want to hear it again for the current address.
 
 ### Status Page
 
-Monitor system health: memory and storage usage, networking details, animation state, the reason for the last reboot, and the responsiveness of any configured audio modules. Download or restore your entire configuration as a JSON backup file from here — restoring never overwrites WiFi credentials, so a backup is safe to move between devices.
+Monitor system health: memory and storage usage, networking details, animation state, the reason for the last reboot, and the responsiveness of any configured audio modules.
 
 ![Status page](docs/screenshots/status.png)
 

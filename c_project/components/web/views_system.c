@@ -10,6 +10,7 @@
 #include "ip_announcement.h"
 #include "json_helpers.h"
 #include "animation.h"
+#include "leds.h"
 #include "audio_player.h"
 #include "timing.h"
 #include "comms.h"
@@ -946,6 +947,32 @@ static cJSON *build_updates_context(const char *message, const char *error, ota_
     return ctx;
 }
 
+/* All LEDs go dark while an update installs: it's a clear sign something is
+ * happening, and it takes the strips' current draw and the animation task's
+ * work off the device during the long download and flash writes. Returns
+ * whether the animation was already paused (e.g. by the LED picker, or by
+ * an update already in progress), for lights_on_after_failed_update(). */
+static bool lights_off_for_update(void)
+{
+    bool was_paused = animation_is_paused();
+    animation_pause();
+    /* A frame already being drawn when the pause lands would repaint the
+     * LEDs after the clear below; two frame intervals lets it finish. */
+    vTaskDelay(pdMS_TO_TICKS(60));
+    leds_clear();
+    leds_show();
+    return was_paused;
+}
+
+/* After a failed update (a successful one reboots), bring the scenes back,
+ * unless something else had paused the animation before the update. */
+static void lights_on_after_failed_update(bool was_paused)
+{
+    if (!was_paused) {
+        animation_resume();
+    }
+}
+
 static const char *ota_failure_message(esp_err_t err)
 {
     switch (err) {
@@ -993,7 +1020,9 @@ http_response_t *view_updates(http_request_t *req)
     if (strcmp(action, "install") == 0 || strcmp(action, "apply") == 0) {
         ota_check_for_update(&info);
         if (info.update_available) {
+            bool was_paused = lights_off_for_update();
             esp_err_t err = ota_apply(&info); /* Reboots the device on success. */
+            lights_on_after_failed_update(was_paused);
             return webserver_render_response("setup/updates.html",
                            build_updates_context(NULL, ota_failure_message(err), &info));
         }
@@ -1077,7 +1106,9 @@ http_response_t *view_pages_recover(http_request_t *req)
             "<form method=\"GET\" action=\"/\"><button type=\"submit\">Back</button></form>"
             RECOVERY_PAGE_FOOT);
     }
+    bool was_paused = lights_off_for_update();
     ota_apply(&info); /* Reboots on success. */
+    lights_on_after_failed_update(was_paused);
     return response_create(200, "text/html",
         RECOVERY_PAGE_HEAD
         "<h1>Download failed</h1>"
@@ -1465,20 +1496,6 @@ http_response_t *view_status(http_request_t *req)
     cJSON_AddStringToObject(ctx, "current_scene", active_count > 0 ? active_names[active_count - 1] : "");
     cJSON_AddStringToObject(ctx, "active_model", lighting_get_current_model());
 
-    /* Restore-result banner (redirected from /restore?...) */
-    const char *restore_status = request_get_query_param(req, "restore");
-    const char *restore_message = "";
-    const char *restore_class = "";
-    if (restore_status && strcmp(restore_status, "ok") == 0) {
-        restore_message = "Storage restored successfully.";
-        restore_class = "success";
-    } else if (restore_status && strcmp(restore_status, "invalid") == 0) {
-        restore_message = "Restore failed: invalid JSON data.";
-        restore_class = "danger";
-    }
-    cJSON_AddStringToObject(ctx, "restore_message", restore_message);
-    cJSON_AddStringToObject(ctx, "restore_class", restore_class);
-
     add_audio_health_context(ctx);
 
     /* Estimated peak LED draw, from the cache (refreshed on settings saves). */
@@ -1502,6 +1519,28 @@ http_response_t *view_status(http_request_t *req)
     cJSON_AddStringToObject(ctx, "page_title", "Status");
 
     return webserver_render_response("status.html", ctx);
+}
+
+/* Restore-result banner for the Setup page (view_restore() redirects to
+ * /setup?restore=ok|invalid|empty; the Backup & Restore controls are in
+ * the System Settings modal). */
+static void add_restore_banner_context(cJSON *ctx, http_request_t *req)
+{
+    const char *restore_status = request_get_query_param(req, "restore");
+    const char *restore_message = "";
+    const char *restore_class = "";
+    if (restore_status && strcmp(restore_status, "ok") == 0) {
+        restore_message = "Settings restored successfully.";
+        restore_class = "success";
+    } else if (restore_status && strcmp(restore_status, "invalid") == 0) {
+        restore_message = "Restore failed: invalid JSON data.";
+        restore_class = "danger";
+    } else if (restore_status && strcmp(restore_status, "empty") == 0) {
+        restore_message = "Restore failed: no backup data was received.";
+        restore_class = "danger";
+    }
+    cJSON_AddStringToObject(ctx, "restore_message", restore_message);
+    cJSON_AddStringToObject(ctx, "restore_class", restore_class);
 }
 
 http_response_t *view_setup(http_request_t *req)
@@ -1544,6 +1583,7 @@ http_response_t *view_setup(http_request_t *req)
     add_filters_summary_context(ctx);
     add_soundscapes_context(ctx, false);
     add_sounds_context(ctx, false, false);
+    add_restore_banner_context(ctx, req);
 
     return webserver_render_response("setup.html", ctx);
 }

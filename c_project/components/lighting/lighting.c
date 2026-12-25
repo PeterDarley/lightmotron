@@ -614,7 +614,12 @@ void lighting_process_tick(uint32_t tick)
                 has_cycle_limited = true;
                 int duration = job->duration > 0 ? job->duration : 40;
                 int ticks_per_cycle = duration;
-                if (job->period > 0) ticks_per_cycle = job->period;
+                /* For pulse-style patterns, period is the full cycle. For
+                 * dissolve it's each LED's own fade time, and one cycle is
+                 * the whole fade-in (duration). */
+                if (job->period > 0 && strcmp(job->pattern_name, "dissolve") != 0) {
+                    ticks_per_cycle = job->period;
+                }
 
                 int current_cycle = (int)(local_tick / ticks_per_cycle);
 #if LED_DEBUG_ENABLED

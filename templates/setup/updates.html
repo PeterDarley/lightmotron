@@ -67,7 +67,7 @@
     <form hx-post="/updates"
           hx-target="#updates-form"
           hx-swap="outerHTML"
-          hx-confirm="Download and install the update, then reboot? Lights keep running while it downloads; the device restarts at the end and this page will be unreachable for about a minute.">
+          hx-confirm="Download and install the update, then reboot? All lights turn off while it installs; the device restarts at the end and this page will be unreachable for about a minute.">
         <input type="hidden" name="action" value="apply">
         <button type="submit" class="btn btn-danger btn-sm">Install Update</button>
         <span class="htmx-indicator ms-2">

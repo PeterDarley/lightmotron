@@ -86,13 +86,13 @@ http_response_t *view_restore(http_request_t *req)
 {
     const char *json_text = request_get_form_field(req, "backup_json");
     if (!json_text || !json_text[0]) {
-        return response_redirect("/status?restore=empty");
+        return response_redirect("/setup?restore=empty");
     }
 
     cJSON *restored = cJSON_Parse(json_text);
     if (!restored || !cJSON_IsObject(restored)) {
         if (restored) cJSON_Delete(restored);
-        return response_redirect("/status?restore=invalid");
+        return response_redirect("/setup?restore=invalid");
     }
 
     cJSON *sys_data = cJSON_GetObjectItem(restored, "system_settings");
@@ -124,7 +124,7 @@ http_response_t *view_restore(http_request_t *req)
     }
 
     cJSON_Delete(restored);
-    return response_redirect("/status?restore=ok");
+    return response_redirect("/setup?restore=ok");
 }
 
 http_response_t *view_restore_confirm(http_request_t *req)

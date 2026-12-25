@@ -2,5 +2,6 @@
 <form method="POST" action="/restore">
     <textarea name="backup_json" style="display:none;">{{ backup_json }}</textarea>
     <button type="submit" class="btn btn-danger btn-sm">Confirm Restore</button>
-    <a href="/status" class="btn btn-secondary btn-sm ms-2">Cancel</a>
+    <button type="button" class="btn btn-secondary btn-sm ms-2"
+            onclick="document.getElementById('restore-confirm-area').innerHTML = '';">Cancel</button>
 </form>

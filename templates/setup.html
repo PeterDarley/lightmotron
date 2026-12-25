@@ -2,6 +2,13 @@
 <div class="container mt-4">
     <h1 class="mb-4">Setup</h1>
 
+    {% if restore_message %}
+    <div class="alert alert-{{ restore_class }} alert-dismissible fade show" role="alert">
+        {{ restore_message }}
+        <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+    </div>
+    {% endif %}
+
     <div class="setup-card-grid">
         <!-- System Settings Card -->
         <div class="dashboard-card-col">
