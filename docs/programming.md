@@ -378,6 +378,13 @@ Dims the ends of the target range so the middle is brightest, like a camera vign
 |---|---|---|
 | `falloff` | 0.5 | Dimming strength at the edges (0.0 = no dimming, 1.0 = edges fully dark) |
 
+#### `fade_in`
+Ramps the effect from black to full brightness over `duration` ticks from when the effect starts, then has no further effect. Unlike the `fade_in` pattern, it works on any pattern, including animated ones like `lava` and `fire`, and on top of other filters such as `scintillate`. Put it last in the effect's filter list so it scales everything before it.
+
+| Parameter | Default | Description |
+|---|---|---|
+| `duration` | 40 | Ticks to reach full brightness |
+
 ## Colors
 
 Colors can be selected by name or as a custom RGB value. Most patterns take

@@ -38,5 +38,6 @@ void filter_shimmer(const cJSON *params, led_output_t *target, const rgb_t *curr
 void filter_hue_shift(const cJSON *params, led_output_t *target, const rgb_t *current, int count, filter_state_t *state, uint32_t tick);
 void filter_saturation(const cJSON *params, led_output_t *target, const rgb_t *current, int count, filter_state_t *state, uint32_t tick);
 void filter_vignette(const cJSON *params, led_output_t *target, const rgb_t *current, int count, filter_state_t *state, uint32_t tick);
+void filter_fade_in(const cJSON *params, led_output_t *target, const rgb_t *current, int count, filter_state_t *state, uint32_t tick);
 
 #endif /* FILTERS_H */

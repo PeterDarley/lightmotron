@@ -155,7 +155,7 @@
                                 <span class="small text-muted">ticks</span>
                                 <input type="hidden" name="filter_param_duration" id="filter_param_duration" value="{{ filter_val_duration }}">
                             </div>
-                            <small class="text-muted">Spike length. 40 ticks = 1 second.</small>
+                            <small class="text-muted" id="filter_param_duration_hint">Spike length. 40 ticks = 1 second.</small>
                         </div>
                         <div class="col-auto filter-param" data-param="period">
                             <label class="form-label mb-1">Period</label>
@@ -299,7 +299,8 @@ function toggleFilterEditParams() {
         shimmer: ['wavelength', 'speed', 'depth'],
         hue_shift: ['speed', 'offset'],
         saturation: ['amount'],
-        vignette: ['falloff', 'invert']
+        vignette: ['falloff', 'invert'],
+        fade_in: ['duration']
     };
 
     if (select.value && select.value !== 'null') {
@@ -316,6 +317,13 @@ function toggleFilterEditParams() {
         } else {
             paramElements[i].style.display = 'none';
         }
+    }
+
+    var durationHint = document.getElementById('filter_param_duration_hint');
+    if (durationHint) {
+        durationHint.textContent = select.value === 'fade_in'
+            ? 'Time to fade from black to full brightness after the effect starts. Put this filter last. 40 ticks = 1 second.'
+            : 'Spike length. 40 ticks = 1 second.';
     }
 
     var heatHint = document.getElementById('filter_param_heat_hint');

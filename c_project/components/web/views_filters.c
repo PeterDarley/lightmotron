@@ -15,6 +15,7 @@
 #include "persistent_dict.h"
 #include "json_helpers.h"
 #include "lighting.h"
+#include "metadata.h"
 #include "cJSON.h"
 
 #include <string.h>
@@ -24,46 +25,28 @@
 #include <stdbool.h>
 
 /* ---------------------------------------------------------------------
- * Filter metadata — mirrors lib/lighting/metadata.py's FILTER_METADATA.
+ * Filter metadata: the shared filter_metadata_table in metadata.c, so the
+ * editor offers (and saves the settings of) every filter the firmware
+ * has. It used to keep its own copy, which had only the first six.
  * ------------------------------------------------------------------- */
 
-typedef struct {
-    const char *type_name;
-    const char *description;
-    const char *optional[8];
-} filter_meta_entry_t;
-
-static const filter_meta_entry_t FILTER_METADATA[] = {
-    { "null",        "No filter",                    { NULL } },
-    { "sizzle",      "Sizzle filter",                { "frequency", "variation_percent", "heat", NULL } },
-    { "scintillate", "Scintillate filter",           { "frequency", "variation_percent", "heat", NULL } },
-    { "brightness",  "Brightness filter",            { "brightness", NULL } },
-    { "spike",       "Spike filter",                 { "color", "duration", "period", "variation", "heat", "scope", NULL } },
-    { "dropout",     "Dropout filter (black spike)", { "duration", "period", "variation", "heat", "scope", NULL } },
-};
-#define FILTER_METADATA_COUNT (sizeof(FILTER_METADATA) / sizeof(FILTER_METADATA[0]))
-
-static const filter_meta_entry_t *find_filter_meta(const char *type_name)
+static const filter_metadata_t *find_filter_meta(const char *type_name)
 {
-    if (!type_name) return NULL;
-    for (size_t i = 0; i < FILTER_METADATA_COUNT; i++) {
-        if (strcmp(FILTER_METADATA[i].type_name, type_name) == 0) return &FILTER_METADATA[i];
-    }
-    return NULL;
+    return type_name ? metadata_get_filter(type_name) : NULL;
 }
 
 static cJSON *build_filter_metadata_json(void)
 {
     cJSON *root = cJSON_CreateObject();
-    for (size_t i = 0; i < FILTER_METADATA_COUNT; i++) {
+    for (const filter_metadata_t *m = filter_metadata_table; m->name; m++) {
         cJSON *entry = cJSON_CreateObject();
-        cJSON_AddStringToObject(entry, "description", FILTER_METADATA[i].description);
+        cJSON_AddStringToObject(entry, "description", m->description);
         cJSON *optional = cJSON_CreateArray();
-        for (int j = 0; FILTER_METADATA[i].optional[j] != NULL; j++) {
-            cJSON_AddItemToArray(optional, cJSON_CreateString(FILTER_METADATA[i].optional[j]));
+        for (int j = 0; j < m->optional_count; j++) {
+            cJSON_AddItemToArray(optional, cJSON_CreateString(m->optional[j]));
         }
         cJSON_AddItemToObject(entry, "optional", optional);
-        cJSON_AddItemToObject(root, FILTER_METADATA[i].type_name, entry);
+        cJSON_AddItemToObject(root, m->name, entry);
     }
     return root;
 }
@@ -266,9 +249,9 @@ static void fill_filter_edit_context(cJSON *ctx, cJSON *model, const char *filte
         cJSON_AddStringToObject(ctx, "filter_val_variation_percent", buf);
     }
 
-    const filter_meta_entry_t *meta = find_filter_meta(filter_type);
+    const filter_metadata_t *meta = find_filter_meta(filter_type);
     if (meta) {
-        for (int i = 0; meta->optional[i] != NULL; i++) {
+        for (int i = 0; i < meta->optional_count; i++) {
             cJSON *val = cJSON_GetObjectItem(filter_def, meta->optional[i]);
             if (!val) continue;
             char key[64];
@@ -404,9 +387,9 @@ http_response_t *view_filter_edit(http_request_t *req)
         cJSON *def = cJSON_CreateObject();
         cJSON_AddStringToObject(def, "filter", filter_type);
 
-        const filter_meta_entry_t *meta = find_filter_meta(filter_type);
+        const filter_metadata_t *meta = find_filter_meta(filter_type);
         if (meta) {
-            for (int i = 0; meta->optional[i] != NULL; i++) {
+            for (int i = 0; i < meta->optional_count; i++) {
                 const char *param_name = meta->optional[i];
                 char field[64];
                 snprintf(field, sizeof(field), "filter_param_%s", param_name);

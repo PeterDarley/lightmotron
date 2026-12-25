@@ -335,6 +335,12 @@ const filter_metadata_t filter_metadata_table[] = {
         .optional = {"falloff", "invert"},
         .optional_count = 2,
     },
+    {
+        .name = "fade_in",
+        .description = "Fade the effect in from black",
+        .optional = {"duration"},
+        .optional_count = 1,
+    },
     { .name = NULL },
 };
 

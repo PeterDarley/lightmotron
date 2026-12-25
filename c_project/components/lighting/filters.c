@@ -11,9 +11,10 @@ static const char *TAG = "filters";
 
 static const char *filter_names[] = {
     "null", "brightness", "sizzle", "scintillate", "spike", "dropout",
-    "afterglow", "tint", "shimmer", "hue_shift", "saturation", "vignette"
+    "afterglow", "tint", "shimmer", "hue_shift", "saturation", "vignette",
+    "fade_in"
 };
-static const int filter_count_val = 12;
+static const int filter_count_val = 13;
 
 /**
  * Return variation percent (0-100) from filter params, mirroring
@@ -109,6 +110,31 @@ void filter_brightness(const cJSON *params, led_output_t *target, const rgb_t *c
         multiplier = (float)json_get_double(params, "brightness", 1.0);
     }
 
+    for (int i = 0; i < count; i++) {
+        target[i].color.r = color_clamp((int)(target[i].color.r * multiplier));
+        target[i].color.g = color_clamp((int)(target[i].color.g * multiplier));
+        target[i].color.b = color_clamp((int)(target[i].color.b * multiplier));
+    }
+}
+
+/* Ramps the effect's brightness from 0 to full over `duration` ticks from
+ * when the effect starts, then leaves it alone. Works on any pattern,
+ * including animated ones (lava, fire, ...) that can't be faded in by
+ * fading between two fixed colors the way the fade_in pattern does. Put it
+ * last in the filter list so it scales everything before it. */
+void filter_fade_in(const cJSON *params, led_output_t *target, const rgb_t *current,
+                    int count, filter_state_t *state, uint32_t tick)
+{
+    (void)current;
+    (void)state;
+
+    if (count <= 0) return;
+
+    int duration = params ? json_get_int(params, "duration", 40) : 40;
+    if (duration < 1) duration = 1;
+    if ((int)tick >= duration) return;
+
+    float multiplier = (float)tick / (float)duration;
     for (int i = 0; i < count; i++) {
         target[i].color.r = color_clamp((int)(target[i].color.r * multiplier));
         target[i].color.g = color_clamp((int)(target[i].color.g * multiplier));
@@ -507,6 +533,7 @@ static const filter_entry_t filter_table[] = {
     {"hue_shift",   filter_hue_shift},
     {"saturation",  filter_saturation},
     {"vignette",    filter_vignette},
+    {"fade_in",     filter_fade_in},
     {NULL, NULL},
 };
 
