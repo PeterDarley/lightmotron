@@ -12,6 +12,7 @@
 #include "animation.h"
 #include "leds.h"
 #include "audio_player.h"
+#include "audio_scan.h"
 #include "timing.h"
 #include "comms.h"
 #include "asset_cache.h"
@@ -833,6 +834,84 @@ static void enter_wifi_setup_task(void *arg)
  * access point and just reloads; from a WiFi network the device leaves it,
  * so the reply tells the user to join the setup network. Lighting keeps
  * running throughout. */
+/* Appends "a, b, c" for a JSON array of pin numbers ("none" if empty). */
+static void append_pin_list(char *buf, size_t size, size_t *off, const cJSON *pins)
+{
+    int n = 0;
+    const cJSON *p;
+    cJSON_ArrayForEach(p, pins) {
+        if (*off < size) *off += snprintf(buf + *off, size - *off, "%s%d", n++ ? ", " : "", p->valueint);
+    }
+    if (n == 0 && *off < size) *off += snprintf(buf + *off, size - *off, "none");
+}
+
+/* POST /system_settings/audio_scan: look for MP3 modules on unused pins
+ * (audio_scan.h) and check the configured ones, and report both as an
+ * HTML fragment for the System Settings modal. */
+http_response_t *view_system_audio_scan(http_request_t *req)
+{
+    (void)req;
+    cJSON *scan = audio_scan_run();
+    cJSON *health = audio_player_check_health();
+
+    size_t size = 3072, off = 0;
+    char *html = malloc(size);
+    if (!html) {
+        cJSON_Delete(scan);
+        cJSON_Delete(health);
+        return response_create(500, "text/plain", "Out of memory");
+    }
+    html[0] = '\0';
+#define OUT(...) do { if (off < size) off += snprintf(html + off, size - off, __VA_ARGS__); } while (0)
+
+    /* Configured modules: their pins are skipped by the scan, so report
+     * whether each one answers instead. */
+    const cJSON *m;
+    cJSON_ArrayForEach(m, health) {
+        bool ok = cJSON_IsTrue(cJSON_GetObjectItem(m, "ok"));
+        OUT("<div class=\"alert alert-%s small py-2 mb-2\">Configured module %d (TX %d, RX %d): %s</div>",
+            ok ? "success" : "warning",
+            json_get_int(m, "module", 0) + 1, json_get_int(m, "tx_pin", -1), json_get_int(m, "rx_pin", -1),
+            ok ? "responding." : "not responding. Check its wiring, or the pins entered for it.");
+    }
+
+    const char *error = json_get_string(scan, "error", NULL);
+    if (error) {
+        OUT("<div class=\"alert alert-danger small py-2 mb-2\">Scan failed: %s</div>", error);
+    } else {
+        cJSON *found = cJSON_GetObjectItem(scan, "found");
+        int found_count = cJSON_GetArraySize(found);
+        if (found_count > 0) {
+            OUT("<div class=\"alert alert-success small py-2 mb-2\"><strong>Found %d module%s on unused pins:</strong><ul class=\"mb-0\">",
+                found_count, found_count == 1 ? "" : "s");
+            const cJSON *f;
+            cJSON_ArrayForEach(f, found) {
+                OUT("<li>TX Pin %d, RX Pin %d</li>", json_get_int(f, "tx_pin", -1), json_get_int(f, "rx_pin", -1));
+            }
+            OUT("</ul>Enter these in the table above (TX Pin goes to the module's RX, RX Pin to its TX) and save.</div>");
+        } else {
+            OUT("<div class=\"alert alert-secondary small py-2 mb-2\">No modules answered on the unused pins.</div>");
+        }
+
+        OUT("<div class=\"small text-muted\">Pins driven high (a module's TX rests high): ");
+        append_pin_list(html, size, &off, cJSON_GetObjectItem(scan, "driven_high"));
+        OUT("<br>Pins held low: ");
+        append_pin_list(html, size, &off, cJSON_GetObjectItem(scan, "driven_low"));
+        OUT("<br>Unconnected or inputs: ");
+        append_pin_list(html, size, &off, cJSON_GetObjectItem(scan, "floating"));
+        OUT("<br>Skipped (in use in these settings): ");
+        append_pin_list(html, size, &off, cJSON_GetObjectItem(scan, "skipped"));
+        OUT("</div>");
+    }
+#undef OUT
+
+    cJSON_Delete(scan);
+    cJSON_Delete(health);
+    http_response_t *resp = response_create(200, "text/html", html);
+    free(html);
+    return resp;
+}
+
 http_response_t *view_system_wifi_setup(http_request_t *req)
 {
     (void)req;

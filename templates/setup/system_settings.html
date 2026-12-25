@@ -212,7 +212,17 @@
                 </tbody>
             </table>
             <button type="button" class="btn btn-sm btn-outline-secondary" onclick="addAudioRow()">+ Add Audio Module</button>
-            <div class="form-text">Configure up to 3 YX5200 modules. Each module connects to a separate UART with its own TX/RX pins.</div>
+            <button type="button" class="btn btn-sm btn-outline-primary ms-2"
+                    hx-post="/system_settings/audio_scan"
+                    hx-params="none"
+                    hx-target="#audio-scan-result"
+                    hx-swap="innerHTML"
+                    hx-indicator="#audio-scan-progress"
+                    hx-disabled-elt="this">Scan Pins for MP3 Players</button>
+            <span id="audio-scan-progress" class="htmx-indicator small text-muted ms-2">Scanning&hellip; this can take up to a minute.</span>
+            <div class="form-text">Configure up to 3 YX5200 modules. Each module connects to a separate UART with its own TX/RX pins.
+                The scan looks for modules on pins not used in these settings, without disturbing anything attached, and checks the configured ones.</div>
+            <div id="audio-scan-result" class="mt-2"></div>
         </div>
 
         <button type="submit" class="btn btn-primary btn-sm">Save Settings</button>

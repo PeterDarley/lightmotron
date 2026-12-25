@@ -194,6 +194,7 @@ void routes_register_all(void)
     webserver_add_route(HTTP_METHOD_GET, "/system_settings/summary", view_system_settings_summary);
     webserver_add_route(HTTP_METHOD_POST, "/system_settings/ip_announced", view_system_settings_ip_announced);
     webserver_add_route(HTTP_METHOD_POST, "/system_settings/wifi_setup", view_system_wifi_setup);
+    webserver_add_route(HTTP_METHOD_POST, "/system_settings/audio_scan", view_system_audio_scan);
     webserver_add_route(HTTP_METHOD_POST, "/system_reboot", view_system_reboot);
     webserver_add_route(HTTP_METHOD_POST, "/system_reboot/confirm", view_system_reboot_confirm);
     webserver_add_route(HTTP_METHOD_GET, "/updates", view_updates);
